@@ -187,6 +187,14 @@ jobs:
         working-directory: flight.mojo
         run: pixi run -e verify verify-cluster
 
+      # Spark Connect over the same read stack, with stock PySpark as the
+      # client. pyspark-client is the connect-only package: no JVM, no jars,
+      # so it runs on a plain runner. Every answer is checked against
+      # PyIceberg reading the same table.
+      - name: stock PySpark reads it over Spark Connect
+        working-directory: flight.mojo
+        run: pixi run -e spark verify-spark
+
   # Imports: no cycles between modules, and each name imported from the
   # module that defines it (github.com/magmalake/customs).
   customs:

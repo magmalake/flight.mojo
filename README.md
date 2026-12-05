@@ -37,6 +37,9 @@ between processes. Flight needs the second and cannot use the first.
 | `src/flight/writer.mojo` | Columns to body buffers, in Arrow's exact per-type buffer counts and order. |
 | `src/flight/server.mojo` | The Flight service over flare's gRPC. |
 | `src/flight/flight_pb.mojo` | Generated from `proto/flight.proto`; do not edit. |
+| `src/flight/spark_connect.mojo` | A Spark Connect service over the same gRPC; see [Spark Connect](#spark-connect). |
+| `src/flight/spark_plan.mojo` | Spark Connect plans read into a scan: table, projection, filter, limit. |
+| `src/flight/spark_connect_pb.mojo` | Generated from `proto/spark_connect.proto` by `pixi run gen-spark-pb`; do not edit. |
 
 Supported types are `int64`, `float64`, `bool`, `utf8` and `timestamp`.
 Dictionaries, nested types and compression are not implemented, and a batch
@@ -81,6 +84,7 @@ pixi run -e verify verify-ipc       # pyarrow reads an IPC stream we wrote
 pixi run -e verify verify-flight    # pyarrow.flight drives the in-memory server
 pixi run -e verify verify-iceberg   # pyarrow.flight reads a real Iceberg table
 pixi run -e verify verify-cluster   # ...from two worker processes behind a coordinator
+pixi run -e spark verify-spark     # stock PySpark reads it over Spark Connect
 pixi run test                       # the status each bad request is answered with
 ```
 
@@ -172,6 +176,64 @@ workers read the same object store, so any of them can serve any ticket, which
 What this is **not** is a scheduler. Nothing here retries a failed worker,
 notices a slow one, or decides how many there should be. The coordinator deals
 out a plan Iceberg already made, and the client does the fetching.
+
+## Spark Connect
+
+The same read stack also speaks [Spark Connect](https://spark.apache.org/docs/latest/spark-connect-overview.html),
+the protocol PySpark uses for a remote engine, so a stock client reads an
+Iceberg warehouse with no code on its side:
+
+```sh
+pixi run serve-spark && ./build/serve_spark build/warehouse   # sc://127.0.0.1:15002
+```
+
+```python
+spark = SparkSession.builder.remote("sc://127.0.0.1:15002").getOrCreate()
+spark.read.table("db.t").select("a", "b").where("a > 5").limit(10).toPandas()
+spark.read.format("iceberg").load("db/t")       # a table directory in the warehouse
+```
+
+`pixi run -e spark verify-spark` runs that against a table PyIceberg wrote and
+compares every answer with PyIceberg's own scan; the client is
+`pyspark-client`, PySpark's connect-only package, which needs no JVM.
+
+**What a plan may contain.** `Read` of a named table or a path, `Project` of
+plain columns, `Filter` and `Limit`. A filter compares a column with a literal
+(`= == != <> < <= > >=`, either way round) and combines with `AND`, `OR`,
+`NOT`, `IS NULL` and `IS NOT NULL`, whether written as functions
+(`col("a") > 5`) or as SQL text (`.where("a > 5")`, parsed here for that
+grammar). The plan becomes one iceberg.mojo scan: `select`, `filter` in its
+JSON DSL, `ScanOptions.limit`, pinned to one snapshot. Columns are resolved
+case-insensitively, as Spark does by default. Result types are those the IPC
+writer encodes: `long`, `double`, `boolean`, `string`, and `timestamp` /
+`timestamp_ntz` for Iceberg's `timestamptz` / `timestamp`.
+
+**Everything else is refused, by name.** SQL text (`spark.sql`), joins,
+aggregation (`count()` included), sorting, functions and expressions beyond
+the filter grammar, `show()`, `createDataFrame`, writes, UDFs and streaming
+answer with an `AnalysisException` that names the relation, expression or
+function: `does not support the relation Aggregate`. The error carries a
+`google.rpc.ErrorInfo`, which is how PySpark knows to raise that class rather
+than a bare gRPC error. A filter above a limit (`limit(3).where(...)`) is
+refused too, because pushing it into the scan would filter first.
+
+**The RPCs.** `ExecutePlan`, `AnalyzePlan` (`schema`, `explain`,
+`tree_string`, `is_local`, `is_streaming`, `spark_version`), `Config` (all
+operations, over Spark's defaults for the keys PySpark reads, with the session
+time zone fixed to UTC), `ReattachExecute`, `ReleaseExecute`, `ReleaseSession`
+and `Interrupt`. A reattach does not replay a buffer: the server keeps each
+operation's plan and snapshot until it is released, runs it again, and skips
+the responses the client already has. Response ids are `<operation>:<n>`, so a
+second run hands out the same ones. `AddArtifacts`, `ArtifactStatus`,
+`FetchErrorDetails`, `CloneSession` and `GetStatus` are UNIMPLEMENTED.
+
+**The proto.** `proto/spark_connect.proto` is trimmed from Apache Spark
+4.3.0's `spark/connect/*.proto` (Apache-2.0; the file keeps the license
+header and NOTICE). It is wire-compatible in the way `flight.proto` is:
+oneofs become their member fields, maps become repeated entries, and a field
+that would make a message contain itself is `bytes`, decoded when needed.
+Members not declared are skipped by the decoder and named from their field
+number when refused, so a newer client is answered, not crashed.
 
 ## Status
 
