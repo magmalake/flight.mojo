@@ -139,7 +139,17 @@ message Expression {
     int64 long = 7;
     float float = 10;
     double double = 11;
+    Expression.Literal.Decimal decimal = 12;
     string string = 13;
+    int32 date = 16;
+    int64 timestamp = 17;
+    int64 timestamp_ntz = 18;
+
+    message Decimal {
+      string value = 1;
+      int32 precision = 2;
+      int32 scale = 3;
+    }
   }
 
   message UnresolvedAttribute {
@@ -169,21 +179,45 @@ message Expression {
 
 message DataType {
   // oneof kind (the types a result column can have here)
+  DataType.Binary binary = 2;
   DataType.Boolean boolean = 3;
+  DataType.Integer integer = 6;
   DataType.Long long = 7;
+  DataType.Float float = 8;
   DataType.Double double = 9;
+  DataType.Decimal decimal = 10;
   DataType.String string = 11;
+  DataType.Date date = 14;
   DataType.Timestamp timestamp = 15;
   DataType.TimestampNTZ timestamp_ntz = 16;
+  DataType.Array array = 20;
   DataType.Struct struct_ = 21;
+  DataType.Map map = 22;
 
+  message Binary {
+    uint32 type_variation_reference = 1;
+  }
   message Boolean {
+    uint32 type_variation_reference = 1;
+  }
+  message Integer {
     uint32 type_variation_reference = 1;
   }
   message Long {
     uint32 type_variation_reference = 1;
   }
+  message Float {
+    uint32 type_variation_reference = 1;
+  }
   message Double {
+    uint32 type_variation_reference = 1;
+  }
+  message Decimal {
+    int32 scale = 1;
+    int32 precision = 2;
+    uint32 type_variation_reference = 3;
+  }
+  message Date {
     uint32 type_variation_reference = 1;
   }
   message String {
@@ -206,6 +240,17 @@ message DataType {
     repeated DataType.StructField fields = 1;
     uint32 type_variation_reference = 2;
   }
+  message Array {
+    bytes element_type = 1;          // DataType
+    bool contains_null = 2;
+    uint32 type_variation_reference = 3;
+  }
+  message Map {
+    bytes key_type = 1;              // DataType
+    bytes value_type = 2;            // DataType
+    bool value_contains_null = 3;
+    uint32 type_variation_reference = 4;
+  }
 }
 
 // ── ExecutePlan / ReattachExecute ──────────────────────────────────────────
@@ -215,10 +260,19 @@ message ExecutePlanRequest {
   // UserContext user_context = 2; skipped
   Plan plan = 3;
   string client_type = 4;
-  // repeated RequestOption request_options = 5; skipped
+  repeated ExecutePlanRequest.RequestOption request_options = 5;
   string operation_id = 6;
   repeated string tags = 7;
   string client_observed_server_side_session_id = 8;
+
+  message RequestOption {
+    // oneof request_option (the member read here)
+    ReattachOptions reattach_options = 1;
+  }
+}
+
+message ReattachOptions {
+  bool reattachable = 1;
 }
 
 message ExecutePlanResponse {

@@ -193,9 +193,10 @@ spark.read.table("db.t").select("a", "b").where("a > 5").limit(10).toPandas()
 spark.read.format("iceberg").load("db/t")       # a table directory in the warehouse
 ```
 
-`pixi run -e spark verify-spark` runs that against a table PyIceberg wrote and
-compares every answer with PyIceberg's own scan; the client is
-`pyspark-client`, PySpark's connect-only package, which needs no JVM.
+`pixi run -e spark verify-spark` runs that against tables PyIceberg wrote
+(one of every type, with a null in each, and one large enough to measure the
+server's memory with) and compares every answer with PyIceberg's own scan; the
+client is `pyspark-client`, PySpark's connect-only package, which needs no JVM.
 
 **What a plan may contain.** `Read` of a named table or a path, `Project` of
 plain columns, `Filter` and `Limit`. A filter compares a column with a literal
@@ -204,9 +205,37 @@ plain columns, `Filter` and `Limit`. A filter compares a column with a literal
 (`col("a") > 5`) or as SQL text (`.where("a > 5")`, parsed here for that
 grammar). The plan becomes one iceberg.mojo scan: `select`, `filter` in its
 JSON DSL, `ScanOptions.limit`, pinned to one snapshot. Columns are resolved
-case-insensitively, as Spark does by default. Result types are those the IPC
-writer encodes: `long`, `double`, `boolean`, `string`, and `timestamp` /
-`timestamp_ntz` for Iceberg's `timestamptz` / `timestamp`.
+case-insensitively, as Spark does by default.
+
+A filter above a limit (`limit(9).where(...)`) is applied as Spark applies it:
+the limited rows are read, then filtered, with iceberg.mojo's own row
+evaluation; a further limit above that is the server's. One such filter per
+plan: a filter above a limit above a filter above a limit is refused.
+
+**Types.**
+
+| Iceberg | Spark |
+|---|---|
+| `boolean`, `int`, `long`, `float`, `double` | `boolean`, `integer`, `long`, `float`, `double` |
+| `decimal(p, s)` | `decimal(p, s)` |
+| `date` | `date` |
+| `timestamp`, `timestamptz` | `timestamp_ntz`, `timestamp` |
+| `string`, `uuid` | `string` (a uuid as its 36-character text) |
+| `binary`, `fixed(n)` | `binary` |
+| `list`, `struct`, `map` of those | `array`, `struct`, `map` |
+
+Nulls come through in every one. `time`, the nanosecond timestamps, `variant`,
+`unknown` and the geo types are refused when selected. Filters work on every
+primitive above; a filter on an `array`, `struct` or `map` column is refused.
+
+**Literals are typed against their column**, as Spark's analyzer types them:
+a string compared with a date, timestamp or number is cast to it, a number
+compared with a column of another numeric type is compared exactly (`i > 2.5`
+on an `int` is `i >= 3`, `i < 3000000000` is true for every non-null `int`),
+and a uuid column compares as its text. A literal that cannot be cast is
+Spark's `CAST_INVALID_INPUT` (`NumberFormatException` or `DateTimeException`
+in PySpark), and one of a type that does not compare with the column
+(`date > 5`) is `AnalysisException` `DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES`.
 
 **Everything else is refused, by name.** SQL text (`spark.sql`), joins,
 aggregation (`count()` included), sorting, functions and expressions beyond
@@ -214,14 +243,23 @@ the filter grammar, `show()`, `createDataFrame`, writes, UDFs and streaming
 answer with an `AnalysisException` that names the relation, expression or
 function: `does not support the relation Aggregate`. The error carries a
 `google.rpc.ErrorInfo`, which is how PySpark knows to raise that class rather
-than a bare gRPC error. A filter above a limit (`limit(3).where(...)`) is
-refused too, because pushing it into the scan would filter first.
+than a bare gRPC error.
 
 **The RPCs.** `ExecutePlan`, `AnalyzePlan` (`schema`, `explain`,
 `tree_string`, `is_local`, `is_streaming`, `spark_version`), `Config` (all
 operations, over Spark's defaults for the keys PySpark reads, with the session
 time zone fixed to UTC), `ReattachExecute`, `ReleaseExecute`, `ReleaseSession`
-and `Interrupt`. A reattach does not replay a buffer: the server keeps each
+and `Interrupt`.
+
+`ExecutePlan` streams: each batch is read, encoded and sent when the
+connection has room for it, and an `ArrowBatch` is kept to about 2 MiB, so
+the server holds a data file's worth of the scan and a batch, not the result.
+On a 4-million-row table (a 258 MiB result, 40 data files) its resident size
+grows by about 35 MiB. `Interrupt` stops a running execution before its next
+batch; PySpark, reattaching, raises `OPERATION_CANCELED`. A client that goes
+away takes its stream, and the scan behind it, with it.
+
+A reattach does not replay a buffer: the server keeps each
 operation's plan and snapshot until it is released, runs it again, and skips
 the responses the client already has. Response ids are `<operation>:<n>`, so a
 second run hands out the same ones. `AddArtifacts`, `ArtifactStatus`,

@@ -9,16 +9,36 @@ exactly, which an end-to-end row count would not.
     pixi run test
 """
 
-from flare.grpc import GrpcCallContext, GrpcMetadata, GrpcStatus
+from flare.grpc import (
+    GrpcCallContext,
+    GrpcMetadata,
+    GrpcStatus,
+    encode_grpc_message,
+)
 from flare.grpc.proto import ProtoWriter
+from flare.http.cancel import Cancel
+from flare.http.request import Request
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from flight.ipc import DT_INT64, DT_UTF8, FieldSpec
-from flight.spark_connect import SparkConnectServer, SparkTableSource
+from flight.ipc import (
+    DT_BINARY,
+    DT_DATE32,
+    DT_FLOAT32,
+    DT_INT32,
+    DT_INT64,
+    DT_UTF8,
+    FieldSpec,
+)
+from flight.spark_connect import (
+    SparkBatchReader,
+    SparkConnectServer,
+    SparkTableSource,
+)
 from flight.spark_connect_pb import (
     SPARKCONNECTSERVICE_ANALYZEPLAN_PATH,
     SPARKCONNECTSERVICE_CONFIG_PATH,
     SPARKCONNECTSERVICE_EXECUTEPLAN_PATH,
+    SPARKCONNECTSERVICE_INTERRUPT_PATH,
     SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH,
     SPARKCONNECTSERVICE_RELEASEEXECUTE_PATH,
     AnalyzePlanRequest,
@@ -30,17 +50,20 @@ from flight.spark_connect_pb import (
     ConfigResponse,
     ErrorInfo,
     ExecutePlanRequest,
+    ExecutePlanRequest_RequestOption,
     ExecutePlanResponse,
     Expression,
     Expression_ExpressionString,
     Expression_UnresolvedAttribute,
     Filter,
+    InterruptRequest,
     Limit,
     Plan,
     Project,
     Read,
     Read_NamedTable,
     ReattachExecuteRequest,
+    ReattachOptions,
     Relation,
     ReleaseExecuteRequest,
     ReleaseExecuteRequest_ReleaseAll,
@@ -48,6 +71,7 @@ from flight.spark_connect_pb import (
 )
 from flight.spark_plan import (
     INTERNAL_MESSAGE,
+    ResolvedScan,
     SparkQuery,
     TableColumn,
     TableInfo,
@@ -55,6 +79,7 @@ from flight.spark_plan import (
     compile_relation,
     filter_dsl,
     parse_predicate,
+    resolve,
     spark_error,
     spark_status_for,
     unsupported,
@@ -62,9 +87,41 @@ from flight.spark_plan import (
 from flight.writer import Column
 
 
+struct ProbeReader(Movable, SparkBatchReader):
+    """25 rows in batches of 10, whatever the scan asked for."""
+
+    var columns: List[String]
+    var start: Int
+
+    def __init__(out self, var columns: List[String]):
+        self.columns = columns^
+        self.start = 0
+
+    def next_batch(mut self) raises -> Optional[List[Column]]:
+        if self.start >= 25:
+            return None
+        var start = self.start
+        self.start += 10
+        var cols = List[Column]()
+        for c in self.columns:
+            if c == "id":
+                var v = List[Int64]()
+                for i in range(start, min(start + 10, 25)):
+                    v.append(Int64(i))
+                cols.append(Column.int64(v^))
+            else:
+                var v = List[String]()
+                for i in range(start, min(start + 10, 25)):
+                    v.append(String("n") + String(i))
+                cols.append(Column.utf8(v^))
+        return cols^
+
+
 struct ProbeTables(Copyable, Movable, SparkTableSource):
     """One table, `t`: `id` long, `name` string, and `blob` of a type the
     server cannot send. 25 rows in batches of 10."""
+
+    comptime Reader = ProbeReader
 
     def __init__(out self):
         pass
@@ -86,25 +143,8 @@ struct ProbeTables(Copyable, Movable, SparkTableSource):
         )
         return TableInfo("t", 7, cols^)
 
-    def scan(
-        self, info: TableInfo, columns: List[String], filter: String, limit: Int
-    ) raises -> List[List[Column]]:
-        var out = List[List[Column]]()
-        for start in range(0, 25, 10):
-            var cols = List[Column]()
-            for c in columns:
-                if c == "id":
-                    var v = List[Int64]()
-                    for i in range(start, min(start + 10, 25)):
-                        v.append(Int64(i))
-                    cols.append(Column.int64(v^))
-                else:
-                    var v = List[String]()
-                    for i in range(start, min(start + 10, 25)):
-                        v.append(String("n") + String(i))
-                    cols.append(Column.utf8(v^))
-            out.append(cols^)
-        return out^
+    def open(self, scan: ResolvedScan) raises -> ProbeReader:
+        return ProbeReader(scan.columns.copy())
 
 
 # ── building plans the way PySpark does ─────────────────────────────────────
@@ -292,7 +332,128 @@ def test_unsupported_relations_are_named() raises:
     _compile_refused(_relation_field(10), "SQL")
     # A relation from a Spark newer than the proto: named by number, not a crash.
     _compile_refused(_relation_field(4000), "field 4000")
-    _compile_refused(_where(_limit(_read("t"), 3), "id > 1"), "after a limit")
+    _compile_refused(
+        _where(_limit(_where(_limit(_read("t"), 9), "id > 1"), 3), "id > 2"),
+        "a filter after a limit after a filter after a limit",
+    )
+
+
+def test_filter_above_a_limit() raises:
+    # limit(3).where(...): the limit first, then the filter, as Spark does.
+    var q = compile_relation(Span(_where(_limit(_read("t"), 3), "id > 1")))
+    assert_equal(q.limit, 3)
+    assert_equal(len(q.filters), 0)
+    assert_equal(len(q.post_filters), 1)
+    assert_equal(q.post_limit, -1)
+    # where(a).limit(5).where(b).limit(2): a in the scan, b after its limit.
+    var cols: List[String] = ["id", "name"]
+    var both = compile_relation(
+        Span(
+            _limit(
+                _where(
+                    _limit(_where(_project(_read("t"), cols), "id > 1"), 5),
+                    "id < 9",
+                ),
+                2,
+            )
+        )
+    )
+    assert_equal(both.limit, 5)
+    assert_equal(len(both.filters), 1)
+    assert_equal(len(both.post_filters), 1)
+    assert_equal(both.post_limit, 2)
+    var scan = resolve(both, ProbeTables().table(TableRef(False, "t"), -1))
+    assert_equal(scan.filter, '[">","id",1]')
+    assert_equal(scan.post_filter, '["<","id",9]')
+    assert_true(scan.has_post_filter())
+    assert_equal(scan.row_limit(), 2)
+    # A filter above the limit on a column the result does not keep: the
+    # source reads it as well.
+    var ids: List[String] = ["name"]
+    var narrow = compile_relation(
+        Span(_project(_where(_limit(_read("t"), 4), "id > 1"), ids))
+    )
+    var s2 = resolve(narrow, ProbeTables().table(TableRef(False, "t"), -1))
+    assert_equal(len(s2.columns), 1)
+    assert_equal(len(s2.post_columns), 1)
+    assert_equal(s2.post_columns[0], "id")
+
+
+# ── literals against typed columns ──────────────────────────────────────────
+
+
+def _typed_info() -> TableInfo:
+    var cols = List[TableColumn]()
+    cols.append(
+        TableColumn(FieldSpec.simple("id", DT_INT64, False), True, "long")
+    )
+    cols.append(TableColumn(FieldSpec.simple("i", DT_INT32, True), True, "int"))
+    cols.append(
+        TableColumn(FieldSpec.simple("f", DT_FLOAT32, True), True, "float")
+    )
+    cols.append(
+        TableColumn(FieldSpec.simple("d", DT_DATE32, True), True, "date")
+    )
+    cols.append(
+        TableColumn(
+            FieldSpec.decimal("dec", 10, 2, True), True, "decimal(10, 2)"
+        )
+    )
+    cols.append(
+        TableColumn(FieldSpec.simple("b", DT_BINARY, True), True, "binary")
+    )
+    cols.append(TableColumn(FieldSpec.simple("u", DT_UTF8, True), True, "uuid"))
+    return TableInfo("t", 1, cols^)
+
+
+def _typed(sql: String) raises -> String:
+    var q = compile_relation(Span(_where(_read("t"), sql)))
+    return resolve(q, _typed_info()).filter
+
+
+def _typed_refused(sql: String, error_class: String) raises:
+    try:
+        _ = _typed(sql)
+    except e:
+        assert_equal(_error_class(spark_status_for(e)), error_class)
+        return
+    assert_true(False, String("no error for ") + sql)
+
+
+def test_literals_are_typed_against_their_column() raises:
+    assert_equal(_typed("d = DATE '2024-01-01'"), '["=","d",19723]')
+    assert_equal(_typed("d >= '2024-01-01'"), '[">=","d",19723]')
+    assert_equal(_typed("dec >= 1.5"), '[">=","dec","1.50"]')
+    assert_equal(_typed("i = '5'"), '["=","i",5]')
+    assert_equal(_typed("b = X'6162'"), '["=","b","6162"]')
+    assert_equal(
+        _typed("u = '12345678-1234-5678-1234-567812345678'"),
+        '["=","u","12345678-1234-5678-1234-567812345678"]',
+    )
+
+
+def test_literals_off_the_column_grid() raises:
+    # Every rewrite is a comparison, so a null row is still false under NOT.
+    assert_equal(_typed("i > 2.5"), '[">=","i",3]')
+    assert_equal(_typed("i = 2.5"), '["and",[">","i",2],["<","i",3]]')
+    assert_equal(_typed("i < 3000000000"), '["<=","i",2147483647]')
+    assert_equal(_typed("i = 3000000000"), '[">","i",2147483647]')
+    assert_equal(_typed("dec > 1.005"), '[">=","dec","1.01"]')
+    # A uuid column against a string that is no uuid: never equal, and
+    # ordered by its text.
+    assert_equal(
+        _typed("u = 'x'"), '["<","u","00000000-0000-0000-0000-000000000000"]'
+    )
+    assert_equal(
+        _typed("u < '1'"), '["<=","u","0fffffff-ffff-ffff-ffff-ffffffffffff"]'
+    )
+
+
+def test_literals_that_do_not_fit_are_spark_errors() raises:
+    _typed_refused("id = 'abc'", "CAST_INVALID_INPUT")
+    _typed_refused("d = 'bad'", "CAST_INVALID_INPUT")
+    _typed_refused("d > 5", "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES")
+    _typed_refused("b = 3", "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES")
 
 
 def test_malformed_relation_is_invalid_argument() raises:
@@ -380,6 +541,132 @@ def test_reattach_resumes_and_release_forgets() raises:
         server, SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH, req.encode()
     )
     assert_true("INVALID_HANDLE.OPERATION_NOT_FOUND" in gone.status.message)
+
+
+def test_reattach_cursor() raises:
+    var server = SparkConnectServer(ProbeTables())
+    var ids: List[String] = ["id"]
+    var full = _execute(server, _project(_read("t"), ids), "op3")
+    var req = ReattachExecuteRequest()
+    req.session_id = "s"
+    req.operation_id = "op3"
+    # After the last response: nothing left, and that is not an error.
+    req.last_response_id = String("op3:") + String(len(full.messages) - 1)
+    var tail = _call(
+        server, SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH, req.encode()
+    )
+    assert_equal(tail.status.code, GrpcStatus.OK)
+    assert_equal(len(tail.messages), 0)
+    # A cursor this operation never handed out.
+    for bad in ["op3:99", "other:1", "op3:x"]:
+        req.last_response_id = bad
+        var r = _call(
+            server, SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH, req.encode()
+        )
+        assert_equal(
+            _error_class(r.status), "INVALID_CURSOR.POSITION_NOT_FOUND"
+        )
+
+
+def test_limit_above_a_filter_above_a_limit() raises:
+    # ProbeReader ignores filters, so what is left is the server's own
+    # limit above the post filter: 4 of the 20 rows.
+    var server = SparkConnectServer(ProbeTables())
+    var ids: List[String] = ["id"]
+    var r = _execute(
+        server,
+        _limit(_where(_limit(_project(_read("t"), ids), 20), "id > 1"), 4),
+    )
+    assert_equal(len(r.messages), 3)
+    var b = ExecutePlanResponse.decode(Span(r.messages[1]))
+    assert_equal(b.arrow_batch.value().row_count, 4)
+
+
+def _stream_request(op: String, reattachable: Bool) raises -> Request:
+    var ids: List[String] = ["id"]
+    var req = ExecutePlanRequest()
+    req.session_id = "s"
+    req.operation_id = op
+    req.plan = _plan(_project(_read("t"), ids))
+    if reattachable:
+        var o = ExecutePlanRequest_RequestOption()
+        var ro = ReattachOptions()
+        ro.reattachable = True
+        o.reattach_options = ro^
+        req.request_options.append(o^)
+    var body = List[UInt8]()
+    encode_grpc_message(Span(req.encode()), body, compressed=False)
+    return Request(
+        "POST", String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH), body, "HTTP/2"
+    )
+
+
+def _interrupt(mut server: SparkConnectServer[ProbeTables], op: String) raises:
+    var req = InterruptRequest()
+    req.session_id = "s"
+    req.interrupt_type = 3  # OPERATION_ID
+    req.operation_id = op
+    var r = _call(server, SPARKCONNECTSERVICE_INTERRUPT_PATH, req.encode())
+    assert_equal(r.status.code, GrpcStatus.OK)
+
+
+def test_streamed_execution_and_interrupt() raises:
+    var server = SparkConnectServer(ProbeTables())
+    # Uninterrupted: schema, three batches, complete, one frame each.
+    var resp = server.serve(_stream_request("whole", True))
+    assert_equal(resp.status, 200)
+    var body = resp.body_stream.take()
+    var n = 0
+    while body.next(Cancel.never()):
+        n += 1
+    assert_equal(n, 5)
+
+    # Interrupted after the first batch: the stream ends there, without
+    # ResultComplete, and the reattach PySpark then makes is told.
+    resp = server.serve(_stream_request("cut", True))
+    body = resp.body_stream.take()
+    assert_true(Bool(body.next(Cancel.never())))  # schema
+    assert_true(Bool(body.next(Cancel.never())))  # rows 0-9
+    _interrupt(server, "cut")
+    assert_false(Bool(body.next(Cancel.never())))
+    var re = ReattachExecuteRequest()
+    re.session_id = "s"
+    re.operation_id = "cut"
+    var again = _call(
+        server, SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH, re.encode()
+    )
+    assert_equal(again.status.code, GrpcStatus.CANCELLED)
+    assert_equal(_error_class(again.status), "OPERATION_CANCELED")
+
+    # Not reattachable: nothing could say so later, so the stream fails
+    # rather than end as if complete.
+    resp = server.serve(_stream_request("cut2", False))
+    body = resp.body_stream.take()
+    _ = body.next(Cancel.never())
+    _interrupt(server, "cut2")
+    var raised = False
+    try:
+        _ = body.next(Cancel.never())
+    except:
+        raised = True
+    assert_true(raised)
+
+    # An error before the first response is still a gRPC status.
+    var bad = ExecutePlanRequest()
+    bad.session_id = "s"
+    bad.plan = _plan(_read("other"))
+    var frame = List[UInt8]()
+    encode_grpc_message(Span(bad.encode()), frame, compressed=False)
+    resp = server.serve(
+        Request(
+            "POST",
+            String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH),
+            frame,
+            "HTTP/2",
+        )
+    )
+    assert_false(Bool(resp.body_stream))
+    assert_equal(resp.trailers.get("grpc-status"), "13")
 
 
 def test_execute_refusals() raises:

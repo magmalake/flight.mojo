@@ -21,18 +21,21 @@ in place, so every buffer must land on an 8-byte boundary.
 
 ## What is supported
 
-`int64`, `float64`, `bool`, `utf8` and `timestamp` — the types
-`arrow-mlake`'s `RecordBatch` carries. Each column is written as the two or three buffers Arrow specifies:
-a validity bitmap, then values, plus offsets for `utf8`. Nulls are always
-given a bitmap even when the column has none, because the alternative — a
-length-zero buffer — is legal but has caught readers out.
+`int32`, `int64`, `float32`, `float64`, `bool`, `utf8`, `binary`, `date32`,
+`decimal128` and `timestamp`, and the nested `list`, `struct` and `map` of
+any of them. Each column is written as the buffers Arrow specifies: a
+validity bitmap, then values, plus offsets for `utf8`, `binary`, `list` and
+`map`; a nested column's children follow it, depth first, which is the order
+Arrow lists field nodes and buffers in. Nulls are always given a bitmap even
+when the column has none, because the alternative — a length-zero buffer —
+is legal but has caught readers out.
 
-Dictionaries, nested types and compression are not implemented, and a batch
-using them is rejected rather than half-written.
+Dictionaries, unions and compression are not implemented, and a batch using
+them is rejected rather than half-written.
 """
 
 
-from std.memory import unsafe_memcpy
+from std.memory import ArcPointer, unsafe_memcpy
 from .flatbuf import FlatBufferBuilder
 
 # org.apache.arrow.flatbuf.MetadataVersion
@@ -45,11 +48,18 @@ comptime HEADER_RECORD_BATCH: UInt8 = 3
 # org.apache.arrow.flatbuf.Type union tags
 comptime TYPE_INT: UInt8 = 2
 comptime TYPE_FLOATING_POINT: UInt8 = 3
+comptime TYPE_BINARY: UInt8 = 4
 comptime TYPE_UTF8: UInt8 = 5
 comptime TYPE_BOOL: UInt8 = 6
+comptime TYPE_DECIMAL: UInt8 = 7
+comptime TYPE_DATE: UInt8 = 8
 comptime TYPE_TIMESTAMP: UInt8 = 10
+comptime TYPE_LIST: UInt8 = 12
+comptime TYPE_STRUCT: UInt8 = 13
+comptime TYPE_MAP: UInt8 = 17
 
 # org.apache.arrow.flatbuf.Precision
+comptime PRECISION_SINGLE: Int = 1
 comptime PRECISION_DOUBLE: Int = 2
 
 comptime ENDIANNESS_LITTLE: Int = 0
@@ -65,6 +75,20 @@ comptime DT_TIMESTAMP: Int = 4
 The unit and timezone live in the *schema*, not the values, which is why this
 needs a `FieldSpec` that carries them while the other types do not.
 """
+comptime DT_INT32: Int = 5
+comptime DT_FLOAT32: Int = 6
+comptime DT_DATE32: Int = 7
+"""Days since the epoch, as an `int32`."""
+comptime DT_DECIMAL128: Int = 8
+"""16-byte little-endian two's complement unscaled values; `FieldSpec`
+carries the precision and scale."""
+comptime DT_BINARY: Int = 9
+comptime DT_LIST: Int = 10
+"""One child, the element. Offsets, like `utf8`'s, index the child."""
+comptime DT_STRUCT: Int = 11
+"""One child per field, each as long as the struct."""
+comptime DT_MAP: Int = 12
+"""One child, a non-null struct of `key` and `value`, indexed by offsets."""
 
 # Arrow TimeUnit, and identical to arrow-mlake's TU_* — so a unit read off a
 # scanned column passes straight through without translation.
@@ -74,13 +98,13 @@ comptime TU_MICRO: Int = 2
 comptime TU_NANO: Int = 3
 
 
-@fieldwise_init
 struct FieldSpec(Copyable, ImplicitlyCopyable, Movable):
     """One column's name, type and nullability, as the schema will state it.
 
-    `unit` and `tz` are only read for `DT_TIMESTAMP`; every other type ignores
-    them. They are fields rather than a separate timestamp-only spec because a
-    schema is a list of columns, and a list wants one element type.
+    `unit` and `tz` are only read for `DT_TIMESTAMP`, `precision` and `scale`
+    only for `DT_DECIMAL128`, `children` only for the nested types; every
+    other type ignores them. They are fields rather than separate specs
+    because a schema is a list of columns, and a list wants one element type.
     """
 
     var name: String
@@ -92,6 +116,71 @@ struct FieldSpec(Copyable, ImplicitlyCopyable, Movable):
     """IANA zone name, or empty for a timestamp without one. Iceberg's
     `timestamptz` is UTC and its `timestamp` has no zone; the difference is
     carried here rather than by shifting the values."""
+    var precision: Int
+    var scale: Int
+    var children: ArcPointer[List[FieldSpec]]
+    """A list's element, a struct's fields, a map's one `entries` struct.
+    Shared rather than owned so a spec stays cheap to copy."""
+
+    def __init__(
+        out self,
+        name: String,
+        dtype: Int,
+        nullable: Bool,
+        unit: Int,
+        tz: String,
+    ):
+        self.name = name
+        self.dtype = dtype
+        self.nullable = nullable
+        self.unit = unit
+        self.tz = tz
+        self.precision = 0
+        self.scale = 0
+        self.children = ArcPointer(List[FieldSpec]())
+
+    @staticmethod
+    def decimal(
+        name: String, precision: Int, scale: Int, nullable: Bool
+    ) -> FieldSpec:
+        var f = FieldSpec.simple(name, DT_DECIMAL128, nullable)
+        f.precision = precision
+        f.scale = scale
+        return f
+
+    @staticmethod
+    def nested(
+        name: String, dtype: Int, nullable: Bool, var children: List[FieldSpec]
+    ) -> FieldSpec:
+        """A `DT_LIST` (one child), `DT_STRUCT` or `DT_MAP` (one non-null
+        struct child of `key` and `value`, see `map_of`)."""
+        var f = FieldSpec.simple(name, dtype, nullable)
+        f.children = ArcPointer(children^)
+        return f
+
+    @staticmethod
+    def map_of(
+        name: String, key: FieldSpec, value: FieldSpec, nullable: Bool
+    ) -> FieldSpec:
+        """A map, with the `entries` struct Arrow puts between it and its key
+        and value. The key is never null."""
+        var k = key
+        k.name = "key"
+        k.nullable = False
+        var v = value
+        v.name = "value"
+        var kv = List[FieldSpec]()
+        kv.append(k)
+        kv.append(v)
+        var entries = List[FieldSpec]()
+        entries.append(FieldSpec.nested("entries", DT_STRUCT, False, kv^))
+        return FieldSpec.nested(name, DT_MAP, nullable, entries^)
+
+    def child(self, i: Int) -> FieldSpec:
+        return self.children[][i]
+
+    def num_children(self) -> Int:
+        return len(self.children[])
 
     @staticmethod
     def simple(name: String, dtype: Int, nullable: Bool) -> FieldSpec:
@@ -156,28 +245,52 @@ def _build_type(
         b.add_i16(0, unit, TU_SECOND)
         b.add_offset(1, tz_off)
         return b.end_table()
-    if dtype == DT_INT64:
+    if dtype == DT_INT64 or dtype == DT_INT32:
         b.start_table(2)  # Int { bitWidth, is_signed }
-        b.add_i32(0, 64)
+        b.add_i32(0, 64 if dtype == DT_INT64 else 32)
         b.add_bool(1, True)
         return b.end_table()
-    elif dtype == DT_FLOAT64:
+    elif dtype == DT_FLOAT64 or dtype == DT_FLOAT32:
         b.start_table(1)  # FloatingPoint { precision }
-        b.add_i16(0, PRECISION_DOUBLE)
+        b.add_i16(
+            0, PRECISION_DOUBLE if dtype == DT_FLOAT64 else PRECISION_SINGLE
+        )
         return b.end_table()
-    elif dtype == DT_UTF8:
-        b.start_table(0)  # Utf8 {}
+    elif dtype == DT_DATE32:
+        # Date { unit }. DAY is 0, but the schema's default is MILLISECOND,
+        # so the 0 has to be written: left out, the column reads as date64.
+        b.start_table(1)
+        b.add_i16(0, 0, default=1)
         return b.end_table()
-    elif dtype == DT_BOOL:
-        b.start_table(0)  # Bool {}
+    elif (
+        dtype == DT_UTF8
+        or dtype == DT_BOOL
+        or dtype == DT_BINARY
+        or dtype == DT_LIST
+        or dtype == DT_STRUCT
+    ):
+        b.start_table(0)  # Utf8 {}, Bool {}, Binary {}, List {}, Struct_ {}
+        return b.end_table()
+    elif dtype == DT_MAP:
+        b.start_table(1)  # Map { keysSorted }, false
         return b.end_table()
     raise Error("ipc: unsupported dtype " + String(dtype))
 
 
+def _build_decimal(mut b: FlatBufferBuilder, f: FieldSpec) raises -> Int:
+    # Decimal { precision, scale, bitWidth }; bitWidth defaults to 128 and is
+    # written anyway, since a reader older than the default would want it.
+    b.start_table(3)
+    b.add_i32(0, f.precision)
+    b.add_i32(1, f.scale)
+    b.add_i32(2, 128)
+    return b.end_table()
+
+
 def _type_tag(dtype: Int) raises -> UInt8:
-    if dtype == DT_INT64:
+    if dtype == DT_INT64 or dtype == DT_INT32:
         return TYPE_INT
-    elif dtype == DT_FLOAT64:
+    elif dtype == DT_FLOAT64 or dtype == DT_FLOAT32:
         return TYPE_FLOATING_POINT
     elif dtype == DT_UTF8:
         return TYPE_UTF8
@@ -185,7 +298,42 @@ def _type_tag(dtype: Int) raises -> UInt8:
         return TYPE_BOOL
     elif dtype == DT_TIMESTAMP:
         return TYPE_TIMESTAMP
+    elif dtype == DT_DATE32:
+        return TYPE_DATE
+    elif dtype == DT_DECIMAL128:
+        return TYPE_DECIMAL
+    elif dtype == DT_BINARY:
+        return TYPE_BINARY
+    elif dtype == DT_LIST:
+        return TYPE_LIST
+    elif dtype == DT_STRUCT:
+        return TYPE_STRUCT
+    elif dtype == DT_MAP:
+        return TYPE_MAP
     raise Error("ipc: unsupported dtype " + String(dtype))
+
+
+def _build_field(mut b: FlatBufferBuilder, f: FieldSpec) raises -> Int:
+    """One `Field` table, its children built first: a table cannot be
+    started while another is open, and offsets only point backwards."""
+    var kids = List[Int]()
+    for i in range(f.num_children()):
+        kids.append(_build_field(b, f.child(i)))
+    var kids_off = b.create_offset_vector(kids) if len(kids) > 0 else 0
+    var name_off = b.create_string(f.name)
+    var type_off: Int
+    if f.dtype == DT_DECIMAL128:
+        type_off = _build_decimal(b, f)
+    else:
+        type_off = _build_type(b, f.dtype, f.unit, f.tz)
+    # Field { name, nullable, type_type, type, dictionary, children, ... }
+    b.start_table(7)
+    b.add_offset(0, name_off)
+    b.add_bool(1, f.nullable)
+    b.add_u8(2, _type_tag(f.dtype))
+    b.add_offset(3, type_off)
+    b.add_offset(5, kids_off)
+    return b.end_table()
 
 
 def build_schema_message(fields: List[FieldSpec]) raises -> List[UInt8]:
@@ -196,16 +344,7 @@ def build_schema_message(fields: List[FieldSpec]) raises -> List[UInt8]:
     # refers to it, because offsets only ever point backwards.
     var field_offsets = List[Int]()
     for i in range(len(fields)):
-        var f = fields[i]
-        var name_off = b.create_string(f.name)
-        var type_off = _build_type(b, f.dtype, f.unit, f.tz)
-        # Field { name, nullable, type_type, type, dictionary, children, ... }
-        b.start_table(7)
-        b.add_offset(0, name_off)
-        b.add_bool(1, f.nullable)
-        b.add_u8(2, _type_tag(f.dtype))
-        b.add_offset(3, type_off)
-        field_offsets.append(b.end_table())
+        field_offsets.append(_build_field(b, fields[i]))
 
     var fields_vec = b.create_offset_vector(field_offsets)
 
@@ -243,7 +382,25 @@ def build_record_batch_message(
     buffers: List[BufferSpec],
     body_length: Int,
 ) raises -> List[UInt8]:
-    """Encode a `Message` wrapping a `RecordBatch`.
+    """Encode a `Message` wrapping a `RecordBatch` of flat columns, every
+    field node `length` rows long."""
+    var lengths = List[Int]()
+    for _ in range(len(null_counts)):
+        lengths.append(length)
+    return build_record_batch_message_nodes(
+        length, lengths, null_counts, buffers, body_length
+    )
+
+
+def build_record_batch_message_nodes(
+    length: Int,
+    node_lengths: List[Int],
+    null_counts: List[Int],
+    buffers: List[BufferSpec],
+    body_length: Int,
+) raises -> List[UInt8]:
+    """Encode a `Message` wrapping a `RecordBatch`, one field node per entry
+    of `node_lengths`: a nested column's children have lengths of their own.
 
     `nodes` and `buffers` are vectors of *structs*, which FlatBuffers stores
     inline rather than by reference — so they are written directly into the
@@ -262,7 +419,7 @@ def build_record_batch_message(
     b.start_vector(16, len(null_counts), 8)
     for i in range(len(null_counts) - 1, -1, -1):
         b.prepend_i64(null_counts[i])
-        b.prepend_i64(length)
+        b.prepend_i64(node_lengths[i])
     var nodes_vec = b.end_vector()
 
     # RecordBatch { length, nodes, buffers, compression, variadic }

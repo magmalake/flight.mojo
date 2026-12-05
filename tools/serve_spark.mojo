@@ -26,6 +26,32 @@ was current when the plan arrived: the projection is `select`, the filter is
 `filter` in the DSL `spark_plan` renders, the limit is `ScanOptions.limit`.
 Partition pruning, file pruning by column statistics, the row-level residual
 and delete files are all iceberg.mojo's, exactly as for `serve_iceberg`.
+
+It is read with a `BatchReader`, one task at a time, and a task is one data
+file, or `SPLIT_BYTES` of one where its row groups allow: that, and one batch
+being encoded, is what the server holds for a scan, however many files the
+table has. (A single file much larger than that is read a split at a time,
+but iceberg.mojo gives each task a buffer the size of the whole file, filled
+only where the split is; on macOS the pages it touched stay resident across
+tasks, so there the server's size still follows the file's.)
+A filter above the limit (`limit(n).where(...)`) is applied here, to each
+batch the limited scan returns, with iceberg.mojo's own row evaluation.
+
+## Types
+
+| Iceberg | Spark | sent as Arrow |
+|---|---|---|
+| boolean, int, long, float, double | boolean, integer, long, float, double | bool, int32, int64, float32, float64 |
+| decimal(p, s) | decimal(p, s) | decimal128(p, s) |
+| date | date | date32 |
+| timestamp, timestamptz | timestamp_ntz, timestamp | timestamp(us), timestamp(us, UTC) |
+| string, uuid | string | utf8 (a uuid in its 36-character form) |
+| binary, fixed(n) | binary | binary |
+| list, struct, map | array, struct, map | list, struct, map |
+
+`time`, the nanosecond timestamps, `variant`, `unknown` and the geo types
+have no Spark type here; a column of one, or a nested column holding one,
+is refused if selected.
 """
 
 from std.os.path import isdir
@@ -33,39 +59,63 @@ from std.pathlib import cwd
 from std.sys import argv
 from std.sys.info import num_logical_cores
 
-from flare.grpc import GrpcStreamingService
 from flare.http import HttpServer
 from flare.http import ServerConfig
 from flare.net import SocketAddr
+from arrow_mlake.arrow import ArrayArena
 from iceberg.catalog.filesystem import find_latest_metadata
+from iceberg.expressions import Expr, bind, parse_filter, rewrite_not
 from iceberg.io import FileIO
+from iceberg.kernels import extract_datum
 from iceberg.metadata import TableMetadata
-from iceberg.read import ScanOptions
-from iceberg.scan import TableScan
+from iceberg.nested import filter_tree
+from iceberg.read import ScanOptions, eval_row
+from iceberg.scan import BatchReader, TableScan
+from iceberg.schema import Schema
 from iceberg.types import (
+    P_BINARY,
     P_BOOLEAN,
+    P_DATE,
+    P_DECIMAL,
     P_DOUBLE,
+    P_FIXED,
+    P_FLOAT,
+    P_INT,
     P_LONG,
     P_STRING,
     P_TIMESTAMP,
     P_TIMESTAMPTZ,
+    P_UUID,
     TK_LIST,
     TK_MAP,
     TK_PRIMITIVE,
+    TypeStore,
     primitive_name,
 )
+from iceberg.values import Datum
 
 from flight.ipc import (
+    DT_BINARY,
     DT_BOOL,
+    DT_DATE32,
+    DT_FLOAT32,
     DT_FLOAT64,
+    DT_INT32,
     DT_INT64,
+    DT_LIST,
+    DT_STRUCT,
     DT_TIMESTAMP,
     DT_UTF8,
     TU_MICRO,
     FieldSpec,
 )
-from flight.spark_connect import SparkConnectServer, SparkTableSource
+from flight.spark_connect import (
+    SparkBatchReader,
+    SparkConnectServer,
+    SparkTableSource,
+)
 from flight.spark_plan import (
+    ResolvedScan,
     TableColumn,
     TableInfo,
     TableRef,
@@ -73,7 +123,13 @@ from flight.spark_plan import (
     unsupported,
 )
 from flight.writer import Column
-from iceberg_columns import to_column
+from iceberg_columns import spark_column
+
+comptime SPLIT_BYTES = 8 << 20
+"""The most of a data file one scan task covers, when its row groups allow:
+the unit a scan holds in memory at a time."""
+comptime BATCH_ROWS = 65536
+"""Rows per `ArrowBatch` at most."""
 
 
 def _read_text(path: String) raises -> String:
@@ -105,6 +161,8 @@ def _not_found(table: TableRef) -> Error:
 
 struct IcebergTables(Copyable, Movable, SparkTableSource):
     """Every Iceberg table under one warehouse directory."""
+
+    comptime Reader = IcebergReader
 
     var warehouse: String
 
@@ -179,82 +237,255 @@ struct IcebergTables(Copyable, Movable, SparkTableSource):
         var schema = scan.schema()
         var cols = List[TableColumn]()
         for f in schema.columns():
-            ref node = schema.store.nodes[f.type]
-            var nullable = not f.required
-            var spec = FieldSpec.simple(f.name, DT_INT64, nullable)
-            var ok = node.kind == TK_PRIMITIVE
-            var name = String("struct")
-            if node.kind == TK_LIST:
-                name = "list"
-            elif node.kind == TK_MAP:
-                name = "map"
-            if ok:
-                name = primitive_name(node.prim)
-                if node.prim == P_LONG:
-                    spec.dtype = DT_INT64
-                elif node.prim == P_DOUBLE:
-                    spec.dtype = DT_FLOAT64
-                elif node.prim == P_BOOLEAN:
-                    spec.dtype = DT_BOOL
-                elif node.prim == P_STRING:
-                    spec.dtype = DT_UTF8
-                elif node.prim == P_TIMESTAMP or node.prim == P_TIMESTAMPTZ:
-                    # Iceberg's timestamptz is an instant stored in UTC.
-                    spec = FieldSpec(
-                        f.name,
-                        DT_TIMESTAMP,
-                        nullable,
-                        TU_MICRO,
-                        String("UTC") if node.prim
-                        == P_TIMESTAMPTZ else String(""),
-                    )
-                else:
-                    ok = False
-            cols.append(TableColumn(spec, ok, name))
+            var t = _spark_field(schema.store, f.type, f.name, not f.required)
+            cols.append(TableColumn(t[0], t[1], t[2]))
         return TableInfo(dir, sid, cols^)
 
-    def scan(
-        self,
-        info: TableInfo,
-        columns: List[String],
-        filter: String,
-        limit: Int,
-    ) raises -> List[List[Column]]:
-        var out = List[List[Column]]()
-        if info.snapshot_id < 0 or limit == 0:
-            return out^
+    def open(self, scan: ResolvedScan) raises -> IcebergReader:
+        if scan.info.snapshot_id < 0 or scan.limit == 0:
+            return IcebergReader.empty(scan)
         var io = FileIO.local()
         var meta = TableMetadata.parse(
-            _read_text(find_latest_metadata(io, info.location))
+            _read_text(find_latest_metadata(io, scan.info.location))
         )
         var options = ScanOptions()
-        if limit > 0:
-            options.limit = limit
-        var batches = (
+        if scan.limit > 0:
+            options.limit = scan.limit
+        options.files_at_once = 1
+        options.batch_size = BATCH_ROWS
+        var read = scan.columns.copy()
+        for c in scan.post_columns:
+            read.append(c)
+        var table = (
             TableScan(meta^, io^)
-            .use_snapshot(info.snapshot_id)
-            .select(columns.copy())
-            .filter(filter)
-            .to_batches(options)
+            .use_snapshot(scan.info.snapshot_id)
+            .with_split_size(SPLIT_BYTES)
+            .select(read^)
+            .filter(scan.filter)
         )
-        for bi in range(len(batches)):
-            ref b = batches[bi]
+        var schema = table.current_schema()
+        return IcebergReader(scan, table.to_batch_reader(options), schema)
+
+
+def _spark_field(
+    store: TypeStore, type: Int, name: String, nullable: Bool
+) -> Tuple[FieldSpec, Bool, String]:
+    """How an Iceberg type is sent to Spark: the field, whether it can be,
+    and the type's name for the error that refuses it when it cannot."""
+    ref node = store.nodes[type]
+    var spec = FieldSpec.simple(name, DT_INT64, nullable)
+    if node.kind == TK_PRIMITIVE:
+        var p = node.prim
+        var pname = primitive_name(p)
+        if p == P_LONG:
+            spec.dtype = DT_INT64
+        elif p == P_INT:
+            spec.dtype = DT_INT32
+        elif p == P_DOUBLE:
+            spec.dtype = DT_FLOAT64
+        elif p == P_FLOAT:
+            spec.dtype = DT_FLOAT32
+        elif p == P_BOOLEAN:
+            spec.dtype = DT_BOOL
+        elif p == P_STRING or p == P_UUID:
+            spec.dtype = DT_UTF8
+        elif p == P_BINARY or p == P_FIXED:
+            spec.dtype = DT_BINARY
+        elif p == P_DATE:
+            spec.dtype = DT_DATE32
+        elif p == P_DECIMAL:
+            if node.precision > 38:
+                return (spec, False, pname)
+            spec = FieldSpec.decimal(name, node.precision, node.scale, nullable)
+        elif p == P_TIMESTAMP or p == P_TIMESTAMPTZ:
+            # Iceberg's timestamptz is an instant stored in UTC.
+            spec = FieldSpec(
+                name,
+                DT_TIMESTAMP,
+                nullable,
+                TU_MICRO,
+                String("UTC") if p == P_TIMESTAMPTZ else String(""),
+            )
+        else:
+            return (spec, False, pname)
+        return (spec, True, pname)
+    if node.kind == TK_LIST:
+        var e = _spark_field(
+            store, node.element, "element", not node.element_required
+        )
+        var kids = List[FieldSpec]()
+        kids.append(e[0])
+        return (
+            FieldSpec.nested(name, DT_LIST, nullable, kids^),
+            e[1],
+            String("list<") + e[2] + ">",
+        )
+    if node.kind == TK_MAP:
+        var k = _spark_field(store, node.key, "key", False)
+        var v = _spark_field(
+            store, node.value, "value", not node.value_required
+        )
+        return (
+            FieldSpec.map_of(name, k[0], v[0], nullable),
+            k[1] and v[1],
+            String("map<") + k[2] + ", " + v[2] + ">",
+        )
+    var kids = List[FieldSpec]()
+    var ok = True
+    var tname = String("struct<")
+    for i in range(len(node.fields)):
+        ref c = node.fields[i]
+        var t = _spark_field(store, c.type, c.name, not c.required)
+        kids.append(t[0])
+        ok = ok and t[1]
+        if i > 0:
+            tname += ", "
+        tname += c.name + ": " + t[2]
+    return (
+        FieldSpec.nested(name, DT_STRUCT, nullable, kids^),
+        ok,
+        tname + ">",
+    )
+
+
+struct IcebergReader(Movable, SparkBatchReader):
+    """One scan as Spark batches: iceberg.mojo's `BatchReader`, then the
+    filter above the limit if there is one, then the Arrow arrays copied into
+    the columns Spark is sent."""
+
+    var reader: Optional[BatchReader]
+    var columns: List[String]
+    var fields: List[FieldSpec]
+    var post: Expr
+    """The filter above the limit, bound and with every `not` pushed to a
+    leaf, so a null compares false either way; empty without one."""
+    var has_post: Bool
+    var post_ids: List[Int]
+    """The field ids of the columns `post` reads, as `eval_row` wants them."""
+    var post_names: List[String]
+    var post_kinds: List[Tuple[UInt8, Int, Int, Int]]
+    """Each of those columns' primitive, precision, scale and length."""
+
+    def __init__(
+        out self, scan: ResolvedScan, var reader: BatchReader, schema: Schema
+    ) raises:
+        self.reader = reader^
+        self.columns = scan.columns.copy()
+        self.fields = scan.fields.copy()
+        self.post = Expr()
+        self.has_post = scan.has_post_filter()
+        self.post_ids = List[Int]()
+        self.post_names = List[String]()
+        self.post_kinds = List[Tuple[UInt8, Int, Int, Int]]()
+        if self.has_post:
+            self.post = rewrite_not(
+                bind(parse_filter(scan.post_filter), schema)
+            )
+            for f in schema.columns():
+                var used = False
+                for n in self.post.nodes:
+                    if n.field_id == f.id:
+                        used = True
+                if not used:
+                    continue
+                ref node = schema.store.nodes[f.type]
+                self.post_ids.append(f.id)
+                self.post_names.append(f.name)
+                self.post_kinds.append(
+                    (node.prim, node.precision, node.scale, node.length)
+                )
+
+    @staticmethod
+    def empty(scan: ResolvedScan) -> IcebergReader:
+        return IcebergReader(scan.columns.copy(), scan.fields.copy())
+
+    def __init__(
+        out self, var columns: List[String], var fields: List[FieldSpec]
+    ):
+        """A reader with nothing to read."""
+        self.reader = None
+        self.columns = columns^
+        self.fields = fields^
+        self.post = Expr()
+        self.has_post = False
+        self.post_ids = List[Int]()
+        self.post_names = List[String]()
+        self.post_kinds = List[Tuple[UInt8, Int, Int, Int]]()
+
+    def next_batch(mut self) raises -> Optional[List[Column]]:
+        if not self.reader:
+            return None
+        while True:
+            var got = self.reader.value().next_batch()
+            if not got:
+                self.reader = None
+                return None
+            var b = got.take()
+            var arena = ArrayArena()
+            var roots = List[Int]()
+            var names = List[String]()
+            if self.has_post:
+                var keep = self._keep(b.arena, b.roots, b.num_rows)
+                var n_keep = 0
+                for k in keep:
+                    if k:
+                        n_keep += 1
+                if n_keep == 0:
+                    continue
+                for r in b.roots:
+                    roots.append(filter_tree(b.arena, r, keep, n_keep, arena))
+                    names.append(b.arena.nodes[r].name)
+            else:
+                swap(arena, b.arena)
+                roots = b.roots.copy()
+                for r in roots:
+                    names.append(arena.nodes[r].name)
             var cols = List[Column]()
             # In the order asked for, whatever order the scan produced.
-            for name in columns:
+            for i in range(len(self.columns)):
                 var found = False
-                for i in range(len(b.roots)):
-                    ref a = b.arena.nodes[b.roots[i]]
-                    if a.name == name:
-                        cols.append(to_column(a))
+                for k in range(len(names)):
+                    if names[k] == self.columns[i]:
+                        cols.append(
+                            spark_column(arena, roots[k], self.fields[i])
+                        )
                         found = True
                         break
                 if not found:
                     raise Error(
-                        String("serve_spark: the scan did not return ") + name
+                        String("serve_spark: the scan did not return ")
+                        + self.columns[i]
                     )
-            out.append(cols^)
-        return out^
+            return cols^
+
+    def _keep(
+        self, arena: ArrayArena, roots: List[Int], rows: Int
+    ) raises -> List[Bool]:
+        """Which rows the filter above the limit keeps."""
+        var slots = List[Int]()
+        for name in self.post_names:
+            var at = -1
+            for k in range(len(roots)):
+                if arena.nodes[roots[k]].name == name:
+                    at = roots[k]
+            if at < 0:
+                raise Error(
+                    String("serve_spark: the scan did not return ") + name
+                )
+            slots.append(at)
+        var keep = List[Bool](capacity=rows)
+        var row = List[Datum]()
+        for i in range(rows):
+            row.clear()
+            for k in range(len(slots)):
+                ref t = self.post_kinds[k]
+                row.append(
+                    extract_datum(
+                        arena.nodes[slots[k]], i, t[0], t[1], t[2], t[3]
+                    )
+                )
+            keep.append(eval_row(self.post, self.post.root, row, self.post_ids))
+        return keep^
 
 
 comptime USAGE = "usage: serve_spark <warehouse-dir> [--port N] [--workers N]"
@@ -309,7 +540,6 @@ def main() raises:
         flush=True,
     )
     print("  reactors:", reactors, flush=True)
-    srv.serve(
-        GrpcStreamingService(SparkConnectServer(IcebergTables(warehouse^))),
-        reactors,
-    )
+    # Mounted directly rather than in GrpcStreamingService, so results
+    # stream instead of being built whole first.
+    srv.serve(SparkConnectServer(IcebergTables(warehouse^)), reactors)

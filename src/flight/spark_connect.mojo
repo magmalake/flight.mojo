@@ -10,13 +10,41 @@ scan, is `spark_plan`'s business; this module is the protocol.
 
 | RPC | answer |
 |---|---|
-| `ExecutePlan` | the result schema, one `ArrowBatch` per batch (each a whole IPC stream of one record batch), then `ResultComplete` |
+| `ExecutePlan` | the result schema, one `ArrowBatch` per batch the source gives (each a whole IPC stream of one record batch; one over about 2 MiB is sent as several), then `ResultComplete`, sent as the scan produces them |
 | `ReattachExecute` | the same responses again, after `last_response_id` |
 | `AnalyzePlan` | `schema`, `explain`, `tree_string`, `is_local`, `is_streaming`, `spark_version` |
 | `Config` | every operation, over a table of Spark defaults plus what the session set |
-| `ReleaseExecute`, `ReleaseSession`, `Interrupt` | forget the operation, the session, or the matching operations |
+| `ReleaseExecute`, `ReleaseSession` | forget the operation or the session |
+| `Interrupt` | stop the matching operations; see below |
 
 Any other path is UNIMPLEMENTED.
+
+## Streaming
+
+Mounted as a flare `Handler` (`serve`), `ExecutePlan` and `ReattachExecute`
+answer with a response whose body is pulled: each `ArrowBatch` is read from
+the source, encoded and framed when the connection has room for it, and not
+before. HTTP/2 flow control is what bounds it: a client that stops reading
+stops the scan, and what the server holds is the batch in hand plus whatever
+the source buffers itself (for `serve_spark`, one data file's worth). Every
+error up to the first response the client would see is still a gRPC status,
+because that first response is produced before the stream is opened.
+
+`serve_server_streaming` answers the same RPCs buffered, for callers (and
+tests) that use the server as a `GrpcServerStreaming`.
+
+## Interrupts
+
+`Interrupt` marks the matching operations interrupted. A stream checks its
+operation before every batch, so a running scan stops at the next one. A
+reattachable stream then ends without `ResultComplete`; the client reattaches,
+as PySpark does on a stream that ends early, and the reattach answers
+`OPERATION_CANCELED`, which PySpark raises. A stream that cannot be
+reattached has no way to report it after its status is sent, so it is cut
+off instead (the connection is reset) rather than ending as if complete.
+
+A client that goes away (a reset stream, a closed connection) takes the
+stream with it: flare drops the body source and the scan with it.
 
 ## Reattaching without buffering
 
@@ -48,13 +76,24 @@ from std.collections import Dict
 from std.collections.span import Span
 from std.memory import ArcPointer
 from std.random import random_ui64
+from std.sys import stderr
 
 from flare.grpc import (
     GrpcCallContext,
     GrpcServerStreamReply,
     GrpcServerStreaming,
     GrpcStatus,
+    GrpcStreamingService,
+    emit_trailing_headers_status,
+    encode_grpc_message,
+    stitch_request_data,
 )
+from flare.http.body import ChunkSource
+from flare.http.cancel import Cancel
+from flare.http.handler import Handler
+from flare.http.request import Request
+from flare.http.response import Response
+from flare.http.response_stream import ChunkSourceBox
 from threads.mutex import Mutex
 
 from .spark_connect_pb import (
@@ -108,7 +147,14 @@ from .spark_plan import (
     unsupported,
     field_name,
 )
-from .writer import Column, write_stream
+from .writer import (
+    Column,
+    approx_bytes,
+    empty_column,
+    head,
+    slice_rows,
+    write_stream,
+)
 
 comptime SPARK_VERSION: StaticString = "4.3.0"
 """What `spark.version` reports: the Spark release whose protocol
@@ -116,6 +162,16 @@ comptime SPARK_VERSION: StaticString = "4.3.0"
 
 comptime MAX_OPERATIONS = 64
 """Operations kept for `ReattachExecute` before the oldest is forgotten."""
+
+
+trait SparkBatchReader(Deinitable, Movable):
+    """One scan, a batch at a time."""
+
+    def next_batch(mut self) raises -> Optional[List[Column]]:
+        """The next batch, its columns in the order the scan asked for; None
+        once the scan is done. Called only as the client makes room, so what
+        a reader holds between calls is what the server holds."""
+        ...
 
 
 trait SparkTableSource(Copyable, Movable):
@@ -127,21 +183,23 @@ trait SparkTableSource(Copyable, Movable):
     INTERNAL, its text kept in the server's log.
     """
 
+    comptime Reader: SparkBatchReader
+
     def table(self, table: TableRef, snapshot_id: Int64) raises -> TableInfo:
         """Find `table` and pin the snapshot every read of the plan uses:
         the current one when `snapshot_id` is -1, else that one (a
         reattach reads what the first execution read)."""
         ...
 
-    def scan(
-        self,
-        info: TableInfo,
-        columns: List[String],
-        filter: String,
-        limit: Int,
-    ) raises -> List[List[Column]]:
-        """The rows: `columns` in that order, `filter` in iceberg.mojo's
-        DSL already applied, at most `limit` rows when it is not -1."""
+    def open(self, scan: ResolvedScan) raises -> Self.Reader:
+        """Start reading `scan`: `scan.columns` in that order, `scan.filter`
+        (iceberg.mojo's DSL) applied, at most `scan.limit` rows when it is
+        not -1. When `scan.has_post_filter()`, the rows the limit let through
+        are then filtered by `scan.post_filter`, which may read the columns
+        in `scan.post_columns` as well; those are not returned. The order of
+        the rows must be the same every time a scan of the same snapshot is
+        opened: a reattach counts its way back to where the client was.
+        `scan.post_limit` is the server's to apply."""
         ...
 
 
@@ -151,6 +209,20 @@ struct _Operation(Copyable, Movable):
     """The plan's relation, as the client sent it."""
     var snapshot_id: Int64
     var tags: List[String]
+    var interrupted: Bool
+    """Set by `Interrupt`: a running stream stops, a reattach is refused."""
+
+
+def _canceled(op_id: String) -> Error:
+    return spark_error(
+        GrpcStatus.CANCELLED,
+        "org.apache.spark.SparkSQLException,org.apache.spark.SparkException",
+        "HY008",
+        "OPERATION_CANCELED",
+        String("[OPERATION_CANCELED] Operation ")
+        + op_id
+        + " has been canceled. SQLSTATE: HY008",
+    )
 
 
 struct _State(Movable):
@@ -241,14 +313,16 @@ def _kv(key: String, value: Optional[String]) -> KeyValue:
 
 
 struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
-    Copyable, GrpcServerStreaming, Movable
+    Copyable, GrpcServerStreaming, Handler, Movable
 ):
     """Serves the tables of one `SparkTableSource` over Spark Connect.
 
-    Mount it the way a `FlightServer` is mounted, wrapped in flare's
-    `GrpcStreamingService`: a unary gRPC call and a server-streaming one
-    are the same frames on the wire, so one streaming handler answers every
-    RPC.
+    Mount it on flare's `HttpServer` directly (`srv.serve(server)`): as a
+    `Handler` it streams `ExecutePlan` and `ReattachExecute` results batch by
+    batch and hands every other RPC to flare's `GrpcStreamingService`, a
+    unary gRPC call and a server-streaming one being the same frames on the
+    wire. Wrapped in `GrpcStreamingService` itself, it answers the same,
+    with results built whole before they are sent.
     """
 
     var source: Self.S
@@ -263,6 +337,39 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
         self.server_session_id = new_id()
         self.state = ArcPointer(_State())
 
+    def serve(self, req: Request) raises -> Response:
+        """The `Handler` entry point: results stream, the rest is unary."""
+        var path = req.url
+        var execute = path == String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH)
+        if not execute and path != String(
+            SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH
+        ):
+            return GrpcStreamingService(self.copy()).serve(req)
+        var me = self.copy()
+        var stream: _ExecStream[Self.S]
+        var first: Optional[List[UInt8]]
+        try:
+            var body = stitch_request_data(
+                Span(req.body), req.headers.get("grpc-encoding")
+            )
+            if execute:
+                stream = me._open_execute(Span(body))
+            else:
+                stream = me._open_reattach(Span(body))
+            # The first response is made before anything is sent, so every
+            # failure up to it (the plan, the table, the first read, a bad
+            # cursor) is still a gRPC status rather than a broken stream.
+            first = stream.next_message()
+        except e:
+            return _status_response(spark_status_for(e))
+        var resp = _status_response(GrpcStatus.ok())
+        resp.body_stream = Optional[ChunkSourceBox](
+            ChunkSourceBox.create[_ExecSource[Self.S]](
+                _ExecSource[Self.S](stream^, first^)
+            )
+        )
+        return resp^
+
     def serve_server_streaming(
         mut self,
         ctx: GrpcCallContext,
@@ -271,9 +378,9 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
         var path = ctx.path
         try:
             if path == String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH):
-                return self._execute_plan(request_bytes)
+                return _drain(self._open_execute(request_bytes))
             elif path == String(SPARKCONNECTSERVICE_REATTACHEXECUTE_PATH):
-                return self._reattach(request_bytes)
+                return _drain(self._open_reattach(request_bytes))
             elif path == String(SPARKCONNECTSERVICE_ANALYZEPLAN_PATH):
                 return _one(self._analyze(request_bytes))
             elif path == String(SPARKCONNECTSERVICE_CONFIG_PATH):
@@ -358,9 +465,9 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
         var info = self.source.table(q.table, snapshot_id)
         return (resolve(q, info^), q.table)
 
-    def _execute_plan(
+    def _open_execute(
         mut self, data: Span[UInt8, _]
-    ) raises -> GrpcServerStreamReply:
+    ) raises -> _ExecStream[Self.S]:
         var req: ExecutePlanRequest
         try:
             req = ExecutePlanRequest.decode(data)
@@ -377,19 +484,37 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
         var op_id = req.operation_id
         if op_id.byte_length() == 0:
             op_id = new_id()
+        var key = _key(req.session_id, op_id)
+        ref st = self.state[]
+        st.lock.lock()
+        var known = st.ops.get(key)
+        st.lock.unlock()
+        if known and known.value().interrupted:
+            # A client retrying an execution that was interrupted.
+            raise _canceled(op_id)
         var scanned = self._scan(root, -1)
-        var msgs = self._responses(req.session_id, op_id, scanned[0], "")
+        var reader = self.source.open(scanned[0])
         self._remember(
             req.session_id,
             op_id,
-            _Operation(root^, scanned[0].info.snapshot_id, req.tags.copy()),
+            _Operation(
+                root^, scanned[0].info.snapshot_id, req.tags.copy(), False
+            ),
         )
-        # Never gzip an Arrow batch; see FlightServer._do_get.
-        return GrpcServerStreamReply.ok(msgs^, compress=False)
+        return _ExecStream[Self.S](
+            self.state,
+            req.session_id,
+            op_id,
+            self.server_session_id,
+            scanned[0],
+            reader^,
+            -1,
+            _reattachable(req),
+        )
 
-    def _reattach(
+    def _open_reattach(
         mut self, data: Span[UInt8, _]
-    ) raises -> GrpcServerStreamReply:
+    ) raises -> _ExecStream[Self.S]:
         var req: ReattachExecuteRequest
         try:
             req = ReattachExecuteRequest.decode(data)
@@ -418,111 +543,35 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
                 + " is invalid. Operation not found.",
             )
         ref op = found.value()
-        var scanned = self._scan(op.root, op.snapshot_id)
-        var msgs = self._responses(
-            req.session_id, req.operation_id, scanned[0], req.last_response_id
-        )
-        return GrpcServerStreamReply.ok(msgs^, compress=False)
-
-    def _base(
-        self, session: String, op_id: String, n: Int
-    ) -> ExecutePlanResponse:
-        var r = ExecutePlanResponse()
-        r.session_id = session
-        r.server_side_session_id = self.server_session_id
-        r.operation_id = op_id
-        # Deterministic, so a reattach that runs the plan again hands out
-        # the same ids and the client's cursor still means something.
-        r.response_id = op_id + ":" + String(n)
-        return r^
-
-    def _responses(
-        self,
-        session: String,
-        op_id: String,
-        scan: ResolvedScan,
-        after: String,
-    ) raises -> List[List[UInt8]]:
-        """Schema, batches, `ResultComplete`; those after `after` if given.
-
-        One record batch per `ArrowBatch`: PySpark checks each batch's
-        `row_count` against the rows of the stream inside it.
-        """
-        var batches = self.source.scan(
-            scan.info, scan.columns, scan.filter, scan.limit
-        )
-        var out = List[ExecutePlanResponse]()
-        var first = self._base(session, op_id, 0)
-        first.schema = spark_schema(scan.fields)
-        out.append(first^)
-
-        var sent = 0
-        for i in range(len(batches)):
-            var rows = batches[i][0].length() if len(batches[i]) > 0 else 0
-            if scan.limit >= 0 and sent + rows > scan.limit:
-                rows = scan.limit - sent
-                if rows <= 0:
-                    break
-                batches[i] = _head(batches[i], rows)
-            if rows == 0:
-                continue
-            out.append(
-                self._arrow(session, op_id, len(out), scan, batches[i], sent)
-            )
-            sent += rows
-        if sent == 0:
-            # An empty result is still one (empty) batch, as Spark sends it:
-            # the client builds its table from a stream either way.
-            var empty = List[Column]()
-            for f in scan.fields:
-                empty.append(Column(f.dtype))
-            out.append(self._arrow(session, op_id, len(out), scan, empty, 0))
-
-        var done = self._base(session, op_id, len(out))
-        done.result_complete = ExecutePlanResponse_ResultComplete()
-        out.append(done^)
-
-        var start = 0
+        if op.interrupted:
+            raise _canceled(req.operation_id)
+        var skip = -1
+        var after = req.last_response_id
         if after.byte_length() > 0:
-            start = -1
-            for i in range(len(out)):
-                if out[i].response_id == after:
-                    start = i + 1
-                    break
-            if start < 0:
-                raise spark_error(
-                    GrpcStatus.FAILED_PRECONDITION,
-                    "org.apache.spark.SparkSQLException",
-                    "",
-                    "INVALID_CURSOR.POSITION_NOT_FOUND",
-                    String("[INVALID_CURSOR.POSITION_NOT_FOUND] The cursor")
-                    + " position id "
-                    + after
-                    + " is not found.",
-                )
-        var msgs = List[List[UInt8]]()
-        for i in range(start, len(out)):
-            msgs.append(out[i].encode())
-        return msgs^
-
-    def _arrow(
-        self,
-        session: String,
-        op_id: String,
-        n: Int,
-        scan: ResolvedScan,
-        batch: List[Column],
-        offset: Int,
-    ) raises -> ExecutePlanResponse:
-        var one = List[List[Column]]()
-        one.append(batch.copy())
-        var ab = ExecutePlanResponse_ArrowBatch()
-        ab.row_count = Int64(batch[0].length()) if len(batch) > 0 else 0
-        ab.data = write_stream(scan.fields, one)
-        ab.start_offset = Int64(offset)
-        var r = self._base(session, op_id, n)
-        r.arrow_batch = ab^
-        return r^
+            # Response ids are `<operation>:<n>`; anything else was never
+            # handed out for this operation.
+            var lead = req.operation_id + ":"
+            var n = -1
+            if after.startswith(lead):
+                try:
+                    n = atol(after[byte = lead.byte_length() :])
+                except:
+                    n = -1
+            if n < 0:
+                raise _cursor_not_found(after)
+            skip = n
+        var scanned = self._scan(op.root, op.snapshot_id)
+        var reader = self.source.open(scanned[0])
+        return _ExecStream[Self.S](
+            self.state,
+            req.session_id,
+            req.operation_id,
+            self.server_session_id,
+            scanned[0],
+            reader^,
+            skip,
+            True,
+        )
 
     # ── AnalyzePlan ────────────────────────────────────────────────────────
 
@@ -735,11 +784,12 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
         return resp.encode()
 
     def _interrupt(mut self, data: Span[UInt8, _]) raises -> List[UInt8]:
-        """Forget the matching operations and name them.
+        """Mark the matching operations interrupted and name them.
 
-        A plan runs to completion inside one request, so there is never a
-        scan in flight to stop from another; what an interrupt can do is end
-        the operations a client could still reattach to.
+        A running stream sees the mark before its next batch and stops; a
+        reattach to a marked operation is answered `OPERATION_CANCELED`.
+        The operation stays until the client releases it, as Spark keeps an
+        interrupted execution until then.
         """
         var req: InterruptRequest
         try:
@@ -774,7 +824,10 @@ struct SparkConnectServer[S: Copyable & Deinitable & SparkTableSource](
             if take:
                 hit.append(k)
         for k in hit:
-            _ = self._forget(k)
+            try:
+                st.ops[k].interrupted = True
+            except:
+                pass
             resp.interrupted_ids.append(String(k[byte = lead.byte_length() :]))
         st.lock.unlock()
         return resp.encode()
@@ -791,20 +844,280 @@ def _one(var msg: List[UInt8]) -> GrpcServerStreamReply:
     return GrpcServerStreamReply.ok(msgs^, compress=False)
 
 
-def _head(cols: List[Column], n: Int) raises -> List[Column]:
-    """The first `n` rows of a batch."""
-    var out = List[Column]()
-    for c in cols:
-        var h = Column(c.dtype)
-        for i in range(min(n, len(c.valid))):
-            h.valid.append(c.valid[i])
-        for i in range(min(n, len(c.i64))):
-            h.i64.append(c.i64[i])
-        for i in range(min(n, len(c.f64))):
-            h.f64.append(c.f64[i])
-        for i in range(min(n, len(c.b))):
-            h.b.append(c.b[i])
-        for i in range(min(n, len(c.s))):
-            h.s.append(c.s[i])
-        out.append(h^)
-    return out^
+comptime MAX_BATCH_BYTES = 2 << 20
+"""The most of a result one `ArrowBatch` carries, about: half the 4 MiB a
+gRPC client accepts in one message by default, so a row-count estimate
+that is off by a little still fits."""
+
+
+def _status_response(status: GrpcStatus) raises -> Response:
+    """A gRPC response with no messages yet: the headers, and `status` in the
+    trailers. `serve` attaches the body stream to the OK one."""
+    var resp = Response(200)
+    resp.headers.set("content-type", "application/grpc")
+    var trailers = emit_trailing_headers_status(status)
+    for i in range(len(trailers)):
+        resp.trailers.set(trailers[i][0], trailers[i][1])
+    return resp^
+
+
+def _cursor_not_found(after: String) -> Error:
+    return spark_error(
+        GrpcStatus.FAILED_PRECONDITION,
+        "org.apache.spark.SparkSQLException",
+        "",
+        "INVALID_CURSOR.POSITION_NOT_FOUND",
+        String("[INVALID_CURSOR.POSITION_NOT_FOUND] The cursor position id ")
+        + after
+        + " is not found.",
+    )
+
+
+def _reattachable(req: ExecutePlanRequest) -> Bool:
+    """Whether the client asked for a reattachable execution
+    (`request_options { reattach_options { reattachable: true } }`), which
+    PySpark does by default."""
+    for o in req.request_options:
+        if o.reattach_options and o.reattach_options.value().reattachable:
+            return True
+    return False
+
+
+struct _ExecStream[S: Copyable & Deinitable & SparkTableSource](Movable):
+    """One execution's responses, made one at a time: the schema, a batch
+    per batch the reader gives, `ResultComplete`. Responses up to `skip` (a
+    reattach's cursor) are counted but neither encoded nor returned."""
+
+    var state: ArcPointer[_State]
+    var session: String
+    var op_id: String
+    var server_session_id: String
+    var scan: ResolvedScan
+    var reader: Self.S.Reader
+    var skip: Int
+    var reattachable: Bool
+    var n: Int
+    """The index of the next response, which is also its id's suffix."""
+    var sent: Int
+    """Rows in the batches so far, skipped ones included: `start_offset`."""
+    var phase: Int
+    """0 schema next, 1 batches, 2 `ResultComplete` next, 3 done."""
+    var pending: List[List[Column]]
+    """The rest of a batch too large to send as one."""
+
+    def __init__(
+        out self,
+        state: ArcPointer[_State],
+        session: String,
+        op_id: String,
+        server_session_id: String,
+        scan: ResolvedScan,
+        var reader: Self.S.Reader,
+        skip: Int,
+        reattachable: Bool,
+    ):
+        self.state = state
+        self.session = session
+        self.op_id = op_id
+        self.server_session_id = server_session_id
+        self.scan = scan.copy()
+        self.reader = reader^
+        self.skip = skip
+        self.reattachable = reattachable
+        self.n = 0
+        self.sent = 0
+        self.phase = 0
+        self.pending = List[List[Column]]()
+
+    def _split(mut self, batch: List[Column]) raises:
+        """`batch` into `pending` as parts of about `MAX_BATCH_BYTES` each,
+        as Spark keeps an `ArrowBatch` under `spark.connect.grpc.arrow.
+        maxBatchSize`: a gRPC client refuses a message over its limit, 4 MiB
+        unless it says otherwise. The split depends on the rows alone, so a
+        reattach that reads them again splits them the same way."""
+        var rows = batch[0].length() if len(batch) > 0 else 0
+        var size = 0
+        for c in batch:
+            size += approx_bytes(c)
+        var parts = max(1, (size + MAX_BATCH_BYTES - 1) // MAX_BATCH_BYTES)
+        if parts == 1 or rows < 2:
+            self.pending.append(batch.copy())
+            return
+        var per = (rows + parts - 1) // parts
+        var start = 0
+        while start < rows:
+            var part = List[Column]()
+            for c in batch:
+                part.append(slice_rows(c, start, per))
+            self.pending.append(part^)
+            start += per
+
+    def _base(mut self) -> ExecutePlanResponse:
+        var r = ExecutePlanResponse()
+        r.session_id = self.session
+        r.server_side_session_id = self.server_session_id
+        r.operation_id = self.op_id
+        # Deterministic, so a reattach that runs the plan again hands out
+        # the same ids and the client's cursor still means something.
+        r.response_id = self.op_id + ":" + String(self.n)
+        self.n += 1
+        return r^
+
+    def _interrupted(self) -> Bool:
+        ref st = self.state[]
+        st.lock.lock()
+        var op = st.ops.get(_key(self.session, self.op_id))
+        st.lock.unlock()
+        return Bool(op) and op.value().interrupted
+
+    def _arrow(
+        mut self, batch: List[Column], offset: Int
+    ) raises -> List[UInt8]:
+        var one = List[List[Column]]()
+        one.append(batch.copy())
+        var ab = ExecutePlanResponse_ArrowBatch()
+        ab.row_count = Int64(batch[0].length()) if len(batch) > 0 else 0
+        ab.data = write_stream(self.scan.fields, one)
+        ab.start_offset = Int64(offset)
+        var r = self._base()
+        r.arrow_batch = ab^
+        return r.encode()
+
+    def next_message(mut self) raises -> Optional[List[UInt8]]:
+        """The next response to send, encoded; None at the end.
+
+        One `ArrowBatch` per record batch: PySpark checks each batch's
+        `row_count` against the rows of the stream inside it.
+        """
+        while True:
+            if self.phase == 0:
+                self.phase = 1
+                var first = self._base()
+                first.schema = spark_schema(self.scan.fields)
+                if self.n - 1 > self.skip:
+                    return first.encode()
+                continue
+            if self.phase == 1:
+                if self._interrupted():
+                    self.phase = 3
+                    if self.reattachable:
+                        # Ended without ResultComplete: the client
+                        # reattaches and is told OPERATION_CANCELED.
+                        return None
+                    raise _canceled(self.op_id)
+                var limit = self.scan.row_limit()
+                if limit >= 0 and self.sent >= limit and self.sent > 0:
+                    self.phase = 2
+                    continue
+                var got: Optional[List[Column]] = None
+                if len(self.pending) > 0:
+                    got = self.pending.pop(0)
+                elif limit != 0:
+                    got = self.reader.next_batch()
+                    if got:
+                        self._split(got.value())
+                        got = self.pending.pop(0)
+                if not got:
+                    self.phase = 2
+                    if self.sent == 0:
+                        # An empty result is still one (empty) batch, as
+                        # Spark sends it: the client builds its table from
+                        # a stream either way.
+                        var empty = List[Column]()
+                        for f in self.scan.fields:
+                            empty.append(empty_column(f))
+                        if self.n > self.skip:
+                            return self._arrow(empty, 0)
+                        self.n += 1
+                    continue
+                var batch = got.take()
+                var rows = batch[0].length() if len(batch) > 0 else 0
+                if limit >= 0 and self.sent + rows > limit:
+                    rows = limit - self.sent
+                    var cut = List[Column]()
+                    for c in batch:
+                        cut.append(head(c, rows))
+                    batch = cut^
+                if rows == 0:
+                    continue
+                var offset = self.sent
+                self.sent += rows
+                if self.n > self.skip:
+                    return self._arrow(batch, offset)
+                self.n += 1  # counted, not encoded
+                continue
+            if self.phase == 2:
+                self.phase = 3
+                var done = self._base()
+                done.result_complete = ExecutePlanResponse_ResultComplete()
+                if self.n - 1 > self.skip:
+                    return done.encode()
+                if self.n - 1 < self.skip:
+                    raise _cursor_not_found(
+                        self.op_id + ":" + String(self.skip)
+                    )
+                return None
+            return None
+
+
+struct _ExecSource[S: Copyable & Deinitable & SparkTableSource](
+    ChunkSource, Movable
+):
+    """An execution as flare's pull-based response body: one gRPC message
+    frame per `next`, made when the connection asks for it."""
+
+    var stream: _ExecStream[Self.S]
+    var first: Optional[List[UInt8]]
+
+    def __init__(
+        out self,
+        var stream: _ExecStream[Self.S],
+        var first: Optional[List[UInt8]],
+    ):
+        self.stream = stream^
+        self.first = first^
+
+    def next(mut self, cancel: Cancel) raises -> Optional[List[UInt8]]:
+        if cancel.cancelled():
+            return None
+        var msg: Optional[List[UInt8]]
+        if self.first:
+            msg = self.first.take()
+            self.first = None
+        else:
+            try:
+                msg = self.stream.next_message()
+            except e:
+                # The status has gone out already. Say what happened in the
+                # log and let flare reset the connection: ending the stream
+                # would read as a result that is complete.
+                _ = spark_status_for(e)
+                print(
+                    "spark connect: operation",
+                    self.stream.op_id,
+                    "ended mid-stream:",
+                    String(e).split("\x1f")[len(String(e).split("\x1f")) - 1],
+                    file=stderr,
+                    flush=True,
+                )
+                raise e^
+        if not msg:
+            return None
+        var frame = List[UInt8]()
+        encode_grpc_message(Span(msg.value()), frame, compressed=False)
+        return frame^
+
+
+def _drain[
+    S: Copyable & Deinitable & SparkTableSource
+](var stream: _ExecStream[S]) raises -> GrpcServerStreamReply:
+    """Every response of an execution, buffered: the `GrpcServerStreaming`
+    form. An error part way through is the call's status, nothing sent."""
+    var msgs = List[List[UInt8]]()
+    while True:
+        var m = stream.next_message()
+        if not m:
+            break
+        msgs.append(m.take())
+    # Never gzip an Arrow batch; see FlightServer._do_get.
+    return GrpcServerStreamReply.ok(msgs^, compress=False)
