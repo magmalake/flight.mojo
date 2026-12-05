@@ -1,0 +1,452 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Apache Spark
+ * Copyright 2014 and onwards The Apache Software Foundation.
+ * This product includes software developed at
+ * The Apache Software Foundation (http://www.apache.org/).
+ */
+
+syntax = "proto3";
+
+// A trimmed Spark Connect, wire-compatible with the real service.
+//
+// MODIFIED from Apache Spark v4.3.0,
+// sql/connect/common/src/main/protobuf/spark/connect/{base,relations,
+// expressions,types}.proto: only the messages and fields this server reads or
+// writes are kept, and four rewrites make the rest fit flare's proto_gen
+// (scalars, nested messages, enums and services; no oneof, maps, imports or
+// recursive message types). Each rewrite leaves the bytes on the wire alone:
+//
+// * a `oneof` becomes its member fields. A oneof is only a rule about which
+//   of its fields may be set; each member keeps its own field number and wire
+//   form. Which member was set is read from the wire (spark_connect.mojo's
+//   `set_field`), because proto3 presence is lost on a decoded scalar;
+// * `map<string, string>` becomes `repeated MapEntry`, which is how a map is
+//   encoded;
+// * a message field is declared `bytes` where the message would otherwise
+//   contain itself (Relation inside Project inside Relation, Expression
+//   inside Expression, DataType inside StructField), and where the server
+//   needs the raw bytes to see which oneof member was set (Plan.root, the
+//   expressions, Literal). A message field and a bytes field are both
+//   length-delimited, so the wire does not change; the server decodes the
+//   bytes when it needs them. Mojo values are not recursive, so this is also
+//   the only way to hold a tree;
+// * enums are int32, `optional` is dropped (the value is still read), and
+//   field names that are Mojo keywords gain a trailing underscore.
+//
+// Fields and messages not listed here are skipped by the decoder, so a client
+// newer than this file is read safely; what the server does not support it
+// names in its error, from the field number (see the tables in
+// spark_connect.mojo).
+//
+// google.rpc.Status and google.rpc.ErrorInfo (Apache-2.0, googleapis) are at
+// the end, for the `grpc-status-details-bin` trailer PySpark turns into a
+// typed exception.
+package spark.connect;
+
+// ── plans ──────────────────────────────────────────────────────────────────
+
+message Plan {
+  // oneof op_type
+  bytes root = 1;                  // Relation
+  bytes command = 2;               // Command: refused, named by its field
+  bytes compressed_operation = 3;  // CompressedOperation: refused
+}
+
+message Relation {
+  // RelationCommon common = 1; skipped
+  // oneof rel_type (only the supported members; the rest are named from the
+  // wire when refused)
+  Read read_ = 2;
+  Project project = 3;
+  Filter filter = 4;
+  Limit limit = 8;
+}
+
+message MapEntry {
+  string key = 1;
+  string value = 2;
+}
+
+message Read {
+  // oneof read_type
+  Read.NamedTable named_table = 1;
+  Read.DataSource data_source = 2;
+  bool is_streaming = 3;
+
+  message NamedTable {
+    string unparsed_identifier = 1;
+    repeated MapEntry options = 2;
+  }
+
+  message DataSource {
+    string format = 1;
+    string schema = 2;
+    repeated MapEntry options = 3;
+    repeated string paths = 4;
+    repeated string predicates = 5;
+  }
+}
+
+message Project {
+  bytes input = 1;                   // Relation
+  repeated bytes expressions = 3;    // Expression
+}
+
+message Filter {
+  bytes input = 1;                   // Relation
+  bytes condition = 2;               // Expression
+}
+
+message Limit {
+  bytes input = 1;                   // Relation
+  int32 limit = 2;
+}
+
+// ── expressions ────────────────────────────────────────────────────────────
+
+message Expression {
+  // ExpressionCommon common = 18; skipped
+  // oneof expr_type
+  bytes literal = 1;               // Expression.Literal
+  Expression.UnresolvedAttribute unresolved_attribute = 2;
+  Expression.UnresolvedFunction unresolved_function = 3;
+  Expression.ExpressionString expression_string = 4;
+  Expression.UnresolvedStar unresolved_star = 5;
+
+  message Literal {
+    // oneof literal_type
+    bytes null = 1;                  // DataType
+    bytes binary = 2;
+    bool boolean = 3;
+    int32 byte = 4;
+    int32 short = 5;
+    int32 integer = 6;
+    int64 long = 7;
+    float float = 10;
+    double double = 11;
+    string string = 13;
+  }
+
+  message UnresolvedAttribute {
+    string unparsed_identifier = 1;
+    int64 plan_id = 2;
+    bool is_metadata_column = 3;
+  }
+
+  message UnresolvedFunction {
+    string function_name = 1;
+    repeated bytes arguments = 2;    // Expression
+    bool is_distinct = 3;
+    bool is_user_defined_function = 4;
+  }
+
+  message ExpressionString {
+    string expression = 1;
+  }
+
+  message UnresolvedStar {
+    string unparsed_target = 1;
+    int64 plan_id = 2;
+  }
+}
+
+// ── types ──────────────────────────────────────────────────────────────────
+
+message DataType {
+  // oneof kind (the types a result column can have here)
+  DataType.Boolean boolean = 3;
+  DataType.Long long = 7;
+  DataType.Double double = 9;
+  DataType.String string = 11;
+  DataType.Timestamp timestamp = 15;
+  DataType.TimestampNTZ timestamp_ntz = 16;
+  DataType.Struct struct_ = 21;
+
+  message Boolean {
+    uint32 type_variation_reference = 1;
+  }
+  message Long {
+    uint32 type_variation_reference = 1;
+  }
+  message Double {
+    uint32 type_variation_reference = 1;
+  }
+  message String {
+    uint32 type_variation_reference = 1;
+    string collation = 2;
+  }
+  message Timestamp {
+    uint32 type_variation_reference = 1;
+  }
+  message TimestampNTZ {
+    uint32 type_variation_reference = 1;
+  }
+  message StructField {
+    string name = 1;
+    bytes data_type = 2;             // DataType
+    bool nullable = 3;
+    string metadata = 4;
+  }
+  message Struct {
+    repeated DataType.StructField fields = 1;
+    uint32 type_variation_reference = 2;
+  }
+}
+
+// ── ExecutePlan / ReattachExecute ──────────────────────────────────────────
+
+message ExecutePlanRequest {
+  string session_id = 1;
+  // UserContext user_context = 2; skipped
+  Plan plan = 3;
+  string client_type = 4;
+  // repeated RequestOption request_options = 5; skipped
+  string operation_id = 6;
+  repeated string tags = 7;
+  string client_observed_server_side_session_id = 8;
+}
+
+message ExecutePlanResponse {
+  string session_id = 1;
+  // oneof response_type (the members this server sends)
+  ExecutePlanResponse.ArrowBatch arrow_batch = 2;
+  DataType schema = 7;
+  string operation_id = 12;
+  string response_id = 13;
+  ExecutePlanResponse.ResultComplete result_complete = 14;
+  string server_side_session_id = 15;
+
+  message ArrowBatch {
+    int64 row_count = 1;
+    bytes data = 2;                  // a whole Arrow IPC stream
+    int64 start_offset = 3;
+  }
+
+  message ResultComplete {
+  }
+}
+
+message ReattachExecuteRequest {
+  string session_id = 1;
+  string operation_id = 3;
+  string client_type = 4;
+  string last_response_id = 5;
+  string client_observed_server_side_session_id = 6;
+}
+
+message ReleaseExecuteRequest {
+  string session_id = 1;
+  string operation_id = 3;
+  string client_type = 4;
+  // oneof release
+  ReleaseExecuteRequest.ReleaseAll release_all = 5;
+  ReleaseExecuteRequest.ReleaseUntil release_until = 6;
+  string client_observed_server_side_session_id = 7;
+
+  message ReleaseAll {
+  }
+  message ReleaseUntil {
+    string response_id = 1;
+  }
+}
+
+message ReleaseExecuteResponse {
+  string session_id = 1;
+  string operation_id = 2;
+  string server_side_session_id = 3;
+}
+
+message ReleaseSessionRequest {
+  string session_id = 1;
+  string client_type = 3;
+  bool allow_reconnect = 4;
+}
+
+message ReleaseSessionResponse {
+  string session_id = 1;
+  string server_side_session_id = 2;
+}
+
+message InterruptRequest {
+  string session_id = 1;
+  string client_type = 3;
+  // InterruptType: 0 UNSPECIFIED, 1 ALL, 2 TAG, 3 OPERATION_ID
+  int32 interrupt_type = 4;
+  // oneof interrupt
+  string operation_tag = 5;
+  string operation_id = 6;
+  string client_observed_server_side_session_id = 7;
+}
+
+message InterruptResponse {
+  string session_id = 1;
+  repeated string interrupted_ids = 2;
+  string server_side_session_id = 3;
+}
+
+// ── AnalyzePlan ────────────────────────────────────────────────────────────
+
+message AnalyzePlanRequest {
+  string session_id = 1;
+  string client_type = 3;
+  // oneof analyze (the members answered; the rest are named when refused)
+  AnalyzePlanRequest.Schema schema = 4;
+  AnalyzePlanRequest.Explain explain = 5;
+  AnalyzePlanRequest.TreeString tree_string = 6;
+  AnalyzePlanRequest.IsLocal is_local = 7;
+  AnalyzePlanRequest.IsStreaming is_streaming = 8;
+  AnalyzePlanRequest.SparkVersion spark_version = 10;
+  string client_observed_server_side_session_id = 17;
+
+  message Schema {
+    Plan plan = 1;
+  }
+  message Explain {
+    Plan plan = 1;
+    int32 explain_mode = 2;
+  }
+  message TreeString {
+    Plan plan = 1;
+    int32 level = 2;
+  }
+  message IsLocal {
+    Plan plan = 1;
+  }
+  message IsStreaming {
+    Plan plan = 1;
+  }
+  message SparkVersion {
+  }
+}
+
+message AnalyzePlanResponse {
+  string session_id = 1;
+  // oneof result
+  AnalyzePlanResponse.Schema schema = 2;
+  AnalyzePlanResponse.Explain explain = 3;
+  AnalyzePlanResponse.TreeString tree_string = 4;
+  AnalyzePlanResponse.IsLocal is_local = 5;
+  AnalyzePlanResponse.IsStreaming is_streaming = 6;
+  AnalyzePlanResponse.SparkVersion spark_version = 8;
+  string server_side_session_id = 15;
+
+  message Schema {
+    DataType schema = 1;
+  }
+  message Explain {
+    string explain_string = 1;
+  }
+  message TreeString {
+    string tree_string = 1;
+  }
+  message IsLocal {
+    bool is_local = 1;
+  }
+  message IsStreaming {
+    bool is_streaming = 1;
+  }
+  message SparkVersion {
+    string version = 1;
+  }
+}
+
+// ── Config ─────────────────────────────────────────────────────────────────
+
+message KeyValue {
+  string key = 1;
+  string value = 2;                  // optional upstream; unset reads as absent
+}
+
+message ConfigRequest {
+  string session_id = 1;
+  ConfigRequest.Operation operation = 3;
+  string client_type = 4;
+  string client_observed_server_side_session_id = 8;
+
+  message Operation {
+    // oneof op_type
+    ConfigRequest.Set set = 1;
+    ConfigRequest.Get get = 2;
+    ConfigRequest.GetWithDefault get_with_default = 3;
+    ConfigRequest.GetOption get_option = 4;
+    ConfigRequest.GetAll get_all = 5;
+    ConfigRequest.Unset unset = 6;
+    ConfigRequest.IsModifiable is_modifiable = 7;
+  }
+  message Set {
+    repeated KeyValue pairs = 1;
+    bool silent = 2;
+  }
+  message Get {
+    repeated string keys = 1;
+  }
+  message GetWithDefault {
+    repeated KeyValue pairs = 1;
+  }
+  message GetOption {
+    repeated string keys = 1;
+  }
+  message GetAll {
+    string prefix = 1;
+  }
+  message Unset {
+    repeated string keys = 1;
+  }
+  message IsModifiable {
+    repeated string keys = 1;
+  }
+}
+
+message ConfigResponse {
+  string session_id = 1;
+  repeated KeyValue pairs = 2;
+  repeated string warnings = 3;
+  string server_side_session_id = 4;
+}
+
+// ── google.rpc (error details) ─────────────────────────────────────────────
+
+// google.rpc.Status
+message RpcStatus {
+  int32 code = 1;
+  string message = 2;
+  repeated RpcAny details = 3;
+}
+
+// google.protobuf.Any
+message RpcAny {
+  string type_url = 1;
+  bytes value = 2;
+}
+
+// google.rpc.ErrorInfo
+message ErrorInfo {
+  string reason = 1;
+  string domain = 2;
+  repeated MapEntry metadata = 3;
+}
+
+service SparkConnectService {
+  rpc ExecutePlan(ExecutePlanRequest) returns (stream ExecutePlanResponse) {}
+  rpc AnalyzePlan(AnalyzePlanRequest) returns (AnalyzePlanResponse) {}
+  rpc Config(ConfigRequest) returns (ConfigResponse) {}
+  rpc Interrupt(InterruptRequest) returns (InterruptResponse) {}
+  rpc ReattachExecute(ReattachExecuteRequest) returns (stream ExecutePlanResponse) {}
+  rpc ReleaseExecute(ReleaseExecuteRequest) returns (ReleaseExecuteResponse) {}
+  rpc ReleaseSession(ReleaseSessionRequest) returns (ReleaseSessionResponse) {}
+}

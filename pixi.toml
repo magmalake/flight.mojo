@@ -71,11 +71,19 @@ verify-iceberg = { cmd = "bash tools/verify_iceberg.sh", depends-on = ["serve-ic
 # gate that would fail if `Location` were dropped, wrong, or all on one worker.
 verify-cluster = { cmd = "bash tools/verify_cluster.sh", depends-on = ["serve-iceberg"] }
 
+# Spark Connect over the same read stack: stock PySpark against a warehouse
+# directory, its answers checked against PyIceberg's.
+serve-spark = { cmd = "mkdir -p build && mojo build -I src -I ../flare_mlake -I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../parquet.mojo/full/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../avro.mojo/src -I ../deflate.mojo/src -I ../thrift.mojo/src -I ../zstd.mojo/src -I ../snappy.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../hashes.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../threads.mojo/src -I ../threads.mojo/compat tools/serve_spark.mojo -o build/serve_spark" }
+verify-spark = { cmd = "bash tools/verify_spark.sh", depends-on = ["serve-spark"] }
+
+# Regenerates src/flight/spark_connect_pb.mojo with flare's proto_gen.
+gen-spark-pb = { cmd = "bash tools/gen_spark_pb.sh" }
+
 # What the server answers each bad request with, called directly rather than
 # over a socket: that reaches the cases a stock client cannot send (bytes that
 # are not a protobuf message) and the one it cannot provoke (a source failing
 # on its own). The gates above check the rest through pyarrow.
-test = { cmd = "mojo run -I src -I ../flare_mlake -I ../threads.mojo/src -I ../threads.mojo/compat tests/test_status.mojo" }
+test = { cmd = "mojo run -I src -I ../flare_mlake -I ../threads.mojo/src -I ../threads.mojo/compat tests/test_status.mojo && mojo run -I src -I ../flare_mlake -I ../threads.mojo/src -I ../threads.mojo/compat tests/test_spark.mojo" }
 
 fmt = { cmd = "mojo format src tools tests" }
 
@@ -90,6 +98,16 @@ libarrow-flight = ">=21"
 pyiceberg = ">=0.9"
 sqlalchemy = ">=2"
 
+[feature.spark.dependencies]
+# Stock PySpark as the Spark Connect client. `pyspark-client` is the
+# connect-only distribution (no JVM, no jars): it brings grpcio,
+# grpcio-status, googleapis-common-protos, pandas and zstandard, which is
+# exactly `pyspark[connect]` minus the 400 MB of Spark it does not use.
+pyspark-client = ">=4.3,<4.4"
+# PySpark 4.3 warns that it does not yet support pandas 3.
+pandas = ">=2.2,<3"
+
 [environments]
 default = { solve-group = "default" }
 verify = { features = ["verify"], solve-group = "default" }
+spark = { features = ["verify", "spark"], solve-group = "default" }
