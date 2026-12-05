@@ -28,22 +28,46 @@ Everything else is refused with `unsupported(...)`, which names the relation,
 expression, function or literal by its Spark name: PySpark raises it as an
 exception rather than waiting on an answer that will not come.
 
-A `Filter` above a `Limit` is refused too. It means "limit, then filter",
-and a scan applies its filter first, so pushing it down would return
-different rows.
+A `Filter` above a `Limit` means "limit, then filter": the filters below the
+limit go to the scan, the limit stops it, and the filter above is applied to
+the rows the limit let through (`ResolvedScan.post_filter`), never pushed
+below it. A `Limit` above that filter limits what it kept. One such step is
+supported; a filter above a second limit is refused.
+
+## Literals and their columns
+
+A literal is typed against the column it is compared with the way Spark's
+type coercion would (`coerce_literal`): an integer against a `long`,
+`double` or `decimal` column, a fraction against an integer column (so
+`id > 5.5` is `id >= 6`), a string against a `date` or `timestamp` column
+(parsed in the session time zone, UTC), a date against a timestamp and so
+on. A literal outside the column's range or finer than its precision becomes
+a comparison with the same answer on every row, nulls included. Types Spark
+would not compare are refused with `DATATYPE_MISMATCH`, and a string that
+does not parse as the column's type with `CAST_INVALID_INPUT`, the error
+classes Spark raises for them.
 """
 
 from std.collections.span import Span
 from std.math import isinf, isnan
+from std.memory import bitcast
 from std.sys import stderr
 
 from flare.grpc import GrpcStatus
 from flare.grpc.proto import ProtoReader
 
 from .ipc import (
+    DT_BINARY,
     DT_BOOL,
+    DT_DATE32,
+    DT_DECIMAL128,
+    DT_FLOAT32,
     DT_FLOAT64,
+    DT_INT32,
     DT_INT64,
+    DT_LIST,
+    DT_MAP,
+    DT_STRUCT,
     DT_TIMESTAMP,
     DT_UTF8,
     TU_MICRO,
@@ -51,9 +75,16 @@ from .ipc import (
 )
 from .spark_connect_pb import (
     DataType,
+    DataType_Array,
+    DataType_Binary,
     DataType_Boolean,
+    DataType_Date,
+    DataType_Decimal,
     DataType_Double,
+    DataType_Float,
+    DataType_Integer,
     DataType_Long,
+    DataType_Map,
     DataType_String,
     DataType_Struct,
     DataType_StructField,
@@ -94,6 +125,8 @@ def spark_error(
     """An error the server answers with gRPC status `code` and a Spark
     `ErrorInfo` naming `java_class`, so PySpark raises the matching
     exception (`AnalysisException` for the analysis class) with `message`.
+    `java_class` may list several classes, most specific first and separated
+    by commas, as Spark lists a class and its parents.
 
     `error_class` and `sql_state` may be empty. `message` goes to the client
     verbatim: name what was wrong with the request, nothing about the
@@ -231,11 +264,17 @@ def _with_details(
     message: String,
 ) raises -> GrpcStatus:
     var info = ErrorInfo()
-    info.reason = java_class
+    var classes = String("[")
+    var first = True
+    for c in java_class.split(","):
+        if first:
+            info.reason = String(c)
+        else:
+            classes += ","
+        classes += _json_quote(String(c))
+        first = False
     info.domain = "org.apache.spark"
-    info.metadata.append(
-        _entry("classes", String("[") + _json_quote(java_class) + "]")
-    )
+    info.metadata.append(_entry("classes", classes + "]"))
     if sql_state.byte_length() > 0:
         info.metadata.append(_entry("sqlState", sql_state))
     if error_class.byte_length() > 0:
@@ -385,16 +424,44 @@ comptime P_NOT_NULL = 6
 comptime P_CMP = 7
 
 
+# What a literal is, before it meets a column. `Lit.text` holds:
+comptime LK_INT = 0
+"""byte, short, int or long: decimal digits."""
+comptime LK_DOUBLE = 1
+"""float or double: the shortest text that reads back as the same double."""
+comptime LK_DECIMAL = 2
+"""A decimal, `-12.50`: SQL's `12.5`, Python's `Decimal`."""
+comptime LK_STRING = 3
+"""The string itself."""
+comptime LK_BOOL = 4
+"""`true` or `false`."""
+comptime LK_DATE = 5
+"""Days since 1970-01-01."""
+comptime LK_TIMESTAMP = 6
+"""Microseconds since the epoch, an instant."""
+comptime LK_TIMESTAMP_NTZ = 7
+"""Microseconds since 1970-01-01T00:00, no zone."""
+comptime LK_BINARY = 8
+"""The bytes in lowercase hex."""
+
+
+@fieldwise_init
+struct Lit(Copyable, ImplicitlyCopyable, Movable):
+    var kind: Int
+    var text: String
+
+
 @fieldwise_init
 struct PredNode(Copyable, Movable):
     """One node of a filter. `op` is a `P_*`; a comparison keeps its DSL
-    operator in `cmp`, the column as the client spelled it, and the literal
-    as JSON text. `left`/`right` index the query's `nodes`."""
+    operator in `cmp`, the column as the client spelled it, and the literal,
+    typed only once the column's type is known. `left`/`right` index the
+    query's `nodes`."""
 
     var op: Int
     var cmp: String
     var column: String
-    var literal: String
+    var literal: Lit
     var left: Int
     var right: Int
 
@@ -407,9 +474,15 @@ struct SparkQuery(Copyable, Movable):
     """Each `Project`, innermost first, as the names the client wrote."""
     var nodes: List[PredNode]
     var filters: List[Int]
-    """Roots in `nodes`, ANDed."""
+    """Roots in `nodes`, ANDed: the filters below any limit, which the scan
+    applies."""
     var limit: Int
     """-1 for no limit."""
+    var post_filters: List[Int]
+    """Roots of the filters above the limit, ANDed: applied to the rows the
+    limit lets through."""
+    var post_limit: Int
+    """A limit above `post_filters`; -1 for none."""
 
     def __init__(out self, table: TableRef):
         self.table = table
@@ -417,24 +490,28 @@ struct SparkQuery(Copyable, Movable):
         self.nodes = List[PredNode]()
         self.filters = List[Int]()
         self.limit = -1
+        self.post_filters = List[Int]()
+        self.post_limit = -1
 
     def add(mut self, var node: PredNode) -> Int:
         self.nodes.append(node^)
         return len(self.nodes) - 1
 
     def leaf(mut self, op: Int, column: String) -> Int:
-        return self.add(PredNode(op, "", column, "", -1, -1))
+        return self.add(PredNode(op, "", column, Lit(LK_BOOL, ""), -1, -1))
 
     def constant(mut self, value: Bool) -> Int:
         return self.add(
-            PredNode(P_TRUE if value else P_FALSE, "", "", "", -1, -1)
+            PredNode(
+                P_TRUE if value else P_FALSE, "", "", Lit(LK_BOOL, ""), -1, -1
+            )
         )
 
-    def compare(mut self, cmp: String, column: String, literal: String) -> Int:
+    def compare(mut self, cmp: String, column: String, literal: Lit) -> Int:
         return self.add(PredNode(P_CMP, cmp, column, literal, -1, -1))
 
     def connective(mut self, op: Int, left: Int, right: Int) -> Int:
-        return self.add(PredNode(op, "", "", "", left, right))
+        return self.add(PredNode(op, "", "", Lit(LK_BOOL, ""), left, right))
 
 
 def _decode_relation(data: Span[UInt8, _]) raises -> Relation:
@@ -537,13 +614,17 @@ def compile_relation(data: Span[UInt8, _]) raises -> SparkQuery:
     if rel.filter:
         ref f = rel.filter.value()
         var q = compile_relation(Span(f.input))
-        if q.limit >= 0:
+        if q.post_limit >= 0:
             raise unsupported(
-                "a filter applied after a limit (limit(n).where(...));"
-                " filter first"
+                "a filter after a limit after a filter after a limit;"
+                " one filter above a limit is supported"
             )
         var root = _predicate(q, Span(f.condition))
-        q.filters.append(root)
+        if q.limit >= 0:
+            # Limit first, then this filter: Spark's order, not the scan's.
+            q.post_filters.append(root)
+        else:
+            q.filters.append(root)
         return q^
 
     if rel.limit:
@@ -556,7 +637,10 @@ def compile_relation(data: Span[UInt8, _]) raises -> SparkQuery:
                 + String(l.limit),
             )
         var n = Int(l.limit)
-        q.limit = n if q.limit < 0 else min(q.limit, n)
+        if len(q.post_filters) > 0:
+            q.post_limit = n if q.post_limit < 0 else min(q.post_limit, n)
+        else:
+            q.limit = n if q.limit < 0 else min(q.limit, n)
         return q^
 
     var k = oneof_case(data, [1])
@@ -577,8 +661,17 @@ def _expression_kind(data: Span[UInt8, _]) raises -> String:
     return String("the expression ") + field_name(k, EXPRESSION_NAMES)
 
 
-def _literal_json(data: Span[UInt8, _]) raises -> String:
-    """A literal as the JSON the filter DSL takes."""
+def _hex(data: Span[UInt8, _]) -> String:
+    comptime HEX = "0123456789abcdef"
+    var out = String("")
+    for b in data:
+        out += String(HEX[byte=Int(b >> 4)])
+        out += String(HEX[byte=Int(b & 0xF)])
+    return out
+
+
+def _literal(data: Span[UInt8, _]) raises -> Lit:
+    """A literal, typed by its Spark kind and not yet by any column."""
     var k = oneof_case(data, [100])
     var l: Expression_Literal
     try:
@@ -586,22 +679,39 @@ def _literal_json(data: Span[UInt8, _]) raises -> String:
     except:
         raise invalid_request("spark connect: a literal is not well formed")
     if k == 3:
-        return "true" if l.boolean else "false"
+        return Lit(LK_BOOL, "true" if l.boolean else "false")
     if k == 4:
-        return String(l.byte)
+        return Lit(LK_INT, String(l.byte))
     if k == 5:
-        return String(l.short)
+        return Lit(LK_INT, String(l.short))
     if k == 6:
-        return String(l.integer)
+        return Lit(LK_INT, String(l.integer))
     if k == 7:
-        return String(l.long)
+        return Lit(LK_INT, String(l.long))
     if k == 10 or k == 11:
         var v = Float64(l.float) if k == 10 else l.double
         if isinf(v) or isnan(v):
             raise unsupported("a NaN or infinite literal in a filter")
-        return String(v)
+        return Lit(LK_DOUBLE, String(v))
+    if k == 12:
+        var text = l.decimal.value().value if l.decimal else String("")
+        if not _parse_num(text):
+            raise invalid_request(
+                String("spark connect: the decimal literal '")
+                + text
+                + "' is not a number"
+            )
+        return Lit(LK_DECIMAL, text)
     if k == 13:
-        return _json_quote(l.string)
+        return Lit(LK_STRING, l.string)
+    if k == 16:
+        return Lit(LK_DATE, String(l.date))
+    if k == 17:
+        return Lit(LK_TIMESTAMP, String(l.timestamp))
+    if k == 18:
+        return Lit(LK_TIMESTAMP_NTZ, String(l.timestamp_ntz))
+    if k == 2:
+        return Lit(LK_BINARY, _hex(Span(l.binary)))
     if k == 1:
         raise unsupported(
             "a comparison with NULL (it is never true; use isNull() or IS NULL)"
@@ -613,17 +723,26 @@ def _literal_json(data: Span[UInt8, _]) raises -> String:
 struct _Operand(Copyable, Movable):
     var is_column: Bool
     var text: String
-    """The column name, or the literal as JSON."""
+    """The column name."""
+    var lit: Lit
+
+
+def _column_operand(name: String) -> _Operand:
+    return _Operand(True, name, Lit(LK_BOOL, ""))
+
+
+def _literal_operand(lit: Lit) -> _Operand:
+    return _Operand(False, "", lit)
 
 
 def _operand(data: Span[UInt8, _]) raises -> _Operand:
     var e = _decode_expression(data)
     if e.unresolved_attribute:
-        return _Operand(
-            True, _unquote(e.unresolved_attribute.value().unparsed_identifier)
+        return _column_operand(
+            _unquote(e.unresolved_attribute.value().unparsed_identifier)
         )
     if len(e.literal) > 0:
-        return _Operand(False, _literal_json(Span(e.literal)))
+        return _literal_operand(_literal(Span(e.literal)))
     raise unsupported(_expression_kind(data) + " as a comparison operand")
 
 
@@ -655,9 +774,9 @@ def _comparison(
     mut q: SparkQuery, cmp: String, a: _Operand, b: _Operand
 ) raises -> Int:
     if a.is_column and not b.is_column:
-        return q.compare(cmp, a.text, b.text)
+        return q.compare(cmp, a.text, b.lit)
     if b.is_column and not a.is_column:
-        return q.compare(_flip(cmp), b.text, a.text)
+        return q.compare(_flip(cmp), b.text, a.lit)
     if a.is_column:
         raise unsupported(
             "comparing two columns; compare a column with a literal"
@@ -671,16 +790,16 @@ def _predicate(mut q: SparkQuery, data: Span[UInt8, _]) raises -> Int:
     if e.expression_string:
         return parse_predicate(q, e.expression_string.value().expression)
     if len(e.literal) > 0:
-        var lit = _literal_json(Span(e.literal))
-        if lit == "true" or lit == "false":
-            return q.constant(lit == "true")
+        var lit = _literal(Span(e.literal))
+        if lit.kind == LK_BOOL:
+            return q.constant(lit.text == "true")
         raise unsupported("a non-boolean literal as a filter")
     if e.unresolved_attribute:
         # A boolean column on its own: `where(col("ok"))`.
         return q.compare(
             "=",
             _unquote(e.unresolved_attribute.value().unparsed_identifier),
-            "true",
+            Lit(LK_BOOL, "true"),
         )
     if e.unresolved_function:
         ref f = e.unresolved_function.value()
@@ -722,7 +841,11 @@ def _predicate(mut q: SparkQuery, data: Span[UInt8, _]) raises -> Int:
 #   not  := NOT not | atom
 #   atom := '(' or ')' | operand [IS [NOT] NULL | cmp operand]
 #   operand := identifier | `quoted identifier` | number | 'string'
-#            | TRUE | FALSE | NULL
+#            | TRUE | FALSE | NULL | DATE 'yyyy-mm-dd' | TIMESTAMP '...'
+#            | TIMESTAMP_NTZ '...' | X'hex'
+#
+# A number is an INT (or BIGINT) literal, a DECIMAL with a point, a DOUBLE
+# with an exponent, as in Spark SQL.
 #   cmp  := = | == | != | <> | < | <= | > | >=
 
 comptime T_IDENT = 0
@@ -936,7 +1059,18 @@ struct _SqlParser:
             var up = t.text.upper()
             if up == "TRUE" or up == "FALSE":
                 self.pos += 1
-                return _Operand(False, up.lower())
+                return _literal_operand(Lit(LK_BOOL, up.lower()))
+            if (
+                up == "DATE"
+                or up == "TIMESTAMP"
+                or up == "TIMESTAMP_LTZ"
+                or up == "TIMESTAMP_NTZ"
+                or up == "X"
+            ) and self.toks[self.pos + 1].kind == T_STRING:
+                self.pos += 2
+                return _literal_operand(
+                    _typed_sql_literal(up, self.toks[self.pos - 1].text)
+                )
             if up == "NULL":
                 raise unsupported(
                     "a comparison with NULL (it is never true; use IS NULL)"
@@ -957,7 +1091,7 @@ struct _SqlParser:
             self.pos += 1
             if self.peek().kind == T_LPAREN:
                 raise self.fail(String("the function '") + t.text + "'")
-            return _Operand(True, t.text)
+            return _column_operand(t.text)
         if t.kind == T_NUMBER:
             self.pos += 1
             try:
@@ -969,10 +1103,15 @@ struct _SqlParser:
                 text = "0" + text
             elif text.startswith("-."):
                 text = "-0" + String(text[byte=1:])
-            return _Operand(False, text)
+            var kind = LK_INT
+            if "e" in text or "E" in text:
+                kind = LK_DOUBLE
+            elif "." in text:
+                kind = LK_DECIMAL
+            return _literal_operand(Lit(kind, text))
         if t.kind == T_STRING:
             self.pos += 1
-            return _Operand(False, _json_quote(t.text))
+            return _literal_operand(Lit(LK_STRING, t.text))
         if t.kind == T_END:
             raise self.fail("it ends where a value belongs")
         raise self.fail(String("'") + t.text + "' where a value belongs")
@@ -1017,9 +1156,9 @@ struct _SqlParser:
             return _comparison(q, _dsl_cmp(t.text), a, b)
         if a.is_column:
             # A boolean column on its own.
-            return q.compare("=", a.text, "true")
-        if a.text == "true" or a.text == "false":
-            return q.constant(a.text == "true")
+            return q.compare("=", a.text, Lit(LK_BOOL, "true"))
+        if a.lit.kind == LK_BOOL:
+            return q.constant(a.lit.text == "true")
         if t.kind == T_IDENT:
             raise self.fail(String("'") + t.text + "'")
         raise self.fail("a value with nothing to compare it to")
@@ -1034,6 +1173,829 @@ def parse_predicate(mut q: SparkQuery, sql: String) raises -> Int:
     if p.peek().kind != T_END:
         raise p.fail(String("unexpected '") + p.peek().text + "'")
     return root
+
+
+# ── literal values ──────────────────────────────────────────────────────────
+
+
+@fieldwise_init
+struct _Num(Copyable, Movable):
+    """An exact decimal: `digits` without leading zeros ("0" for zero),
+    with `scale` of them after the point."""
+
+    var neg: Bool
+    var digits: String
+    var scale: Int
+
+
+def _is_digit(b: UInt8) -> Bool:
+    return b >= 48 and b <= 57
+
+
+def _parse_num(text: String) -> Optional[_Num]:
+    """`-12.50`, `3`, `.5`, `1e+20`, `2.5E-3` as an exact decimal, or None."""
+    var b = text.strip().as_bytes()
+    var n = len(b)
+    var i = 0
+    var neg = False
+    if i < n and (b[i] == 45 or b[i] == 43):
+        neg = b[i] == 45
+        i += 1
+    var digits = String("")
+    var scale = 0
+    var seen = False
+    while i < n and _is_digit(b[i]):
+        digits += String(unsafe_from_utf8=b[i : i + 1])
+        seen = True
+        i += 1
+    if i < n and b[i] == 46:
+        i += 1
+        while i < n and _is_digit(b[i]):
+            digits += String(unsafe_from_utf8=b[i : i + 1])
+            scale += 1
+            seen = True
+            i += 1
+    if not seen:
+        return None
+    if i < n and (b[i] == 101 or b[i] == 69):
+        i += 1
+        var eneg = False
+        if i < n and (b[i] == 45 or b[i] == 43):
+            eneg = b[i] == 45
+            i += 1
+        var e = 0
+        var any = False
+        while i < n and _is_digit(b[i]):
+            e = e * 10 + Int(b[i] - 48)
+            any = True
+            i += 1
+            if e > 400:
+                return None
+        if not any:
+            return None
+        scale += -e if not eneg else e
+    if i != n:
+        return None
+    while scale < 0:
+        digits += "0"
+        scale += 1
+    # Leading zeros off, keeping one.
+    var lead = 0
+    var db = digits.as_bytes()
+    while lead < len(db) - 1 and db[lead] == 48:
+        lead += 1
+    var trimmed = String(digits[byte=lead:])
+    var zero = True
+    for c in trimmed.as_bytes():
+        if c != 48:
+            zero = False
+    return _Num(neg and not zero, trimmed^, scale)
+
+
+@fieldwise_init
+struct _Scaled(Copyable, Movable):
+    """A value on a column's integer grid: `floor` the largest grid point at
+    or below it, `exact` whether it is on the grid, `huge` +1 or -1 when it
+    is beyond any Int128 (and so beyond every column)."""
+
+    var floor: Int128
+    var exact: Bool
+    var huge: Int
+
+
+def _scaled(n: _Num, scale: Int) -> _Scaled:
+    """`n` on the grid of `10^-scale`."""
+    var digits = n.digits
+    var exact = True
+    if n.scale <= scale:
+        for _ in range(scale - n.scale):
+            digits += "0"
+    else:
+        var cut = n.scale - scale
+        var keep = digits.byte_length() - cut
+        var rest = String(digits[byte = max(keep, 0) :])
+        for c in rest.as_bytes():
+            if c != 48:
+                exact = False
+        digits = String(digits[byte = : max(keep, 0)]) if keep > 0 else "0"
+    var db = digits.as_bytes()
+    var lead = 0
+    while lead < len(db) - 1 and db[lead] == 48:
+        lead += 1
+    if len(db) - lead > 37:
+        return _Scaled(0, False, -1 if n.neg else 1)
+    var v = Int128(0)
+    for k in range(lead, len(db)):
+        v = v * 10 + Int128(Int(db[k] - 48))
+    if n.neg:
+        v = -v
+        if not exact:
+            v -= 1  # truncation went up; the floor is one below
+    return _Scaled(v, exact, 0)
+
+
+def _days_from_civil(y: Int, m: Int, d: Int) -> Int:
+    """Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant)."""
+    var yy = y - 1 if m <= 2 else y
+    var era = (yy if yy >= 0 else yy - 399) // 400
+    var yoe = yy - era * 400
+    var mp = m - 3 if m > 2 else m + 9
+    var doy = (153 * mp + 2) // 5 + d - 1
+    var doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _days_in_month(y: Int, m: Int) -> Int:
+    if m == 2:
+        var leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+        return 29 if leap else 28
+    if m == 4 or m == 6 or m == 9 or m == 11:
+        return 30
+    return 31
+
+
+struct _Cursor:
+    var b: List[UInt8]
+    var i: Int
+
+    def __init__(out self, text: String):
+        self.b = List[UInt8](text.strip().as_bytes())
+        self.i = 0
+
+    def done(self) -> Bool:
+        return self.i >= len(self.b)
+
+    def peek(self) -> Int:
+        return Int(self.b[self.i]) if self.i < len(self.b) else -1
+
+    def number(mut self, min_digits: Int, max_digits: Int) -> Int:
+        """An unsigned number of that many digits, or -1."""
+        var start = self.i
+        var v = 0
+        while (
+            self.i < len(self.b)
+            and _is_digit(self.b[self.i])
+            and self.i - start < max_digits
+        ):
+            v = v * 10 + Int(self.b[self.i] - 48)
+            self.i += 1
+        if self.i - start < min_digits:
+            return -1
+        return v
+
+
+def _parse_date_part(mut c: _Cursor) -> Optional[Int]:
+    """`yyyy[-[m]m[-[d]d]]`, as days."""
+    var y = c.number(4, 5)
+    if y < 0:
+        return None
+    var m = 1
+    var d = 1
+    if c.peek() == 45:
+        c.i += 1
+        m = c.number(1, 2)
+        if m < 1 or m > 12:
+            return None
+        if c.peek() == 45:
+            c.i += 1
+            d = c.number(1, 2)
+            if d < 1 or d > _days_in_month(y, m):
+                return None
+    return _days_from_civil(y, m, d)
+
+
+def parse_date(text: String) -> Optional[Int]:
+    """A string as Spark casts it to a date: `yyyy`, `yyyy-[m]m`,
+    `yyyy-[m]m-[d]d`, optionally followed by `T` or a space and anything."""
+    var c = _Cursor(text)
+    var days = _parse_date_part(c)
+    if not days:
+        return None
+    if not c.done() and c.peek() != 84 and c.peek() != 32:
+        return None
+    return days
+
+
+def parse_timestamp(text: String) -> Optional[Int64]:
+    """A string as Spark casts it to a timestamp in the UTC session zone:
+    a date as above, then optionally `T` or a space, `[h]h:[m]m[:[s]s[.f]]`
+    with up to six fraction digits, and a zone `Z`, `UTC` or `+hh:mm`."""
+    var c = _Cursor(text)
+    var days = _parse_date_part(c)
+    if not days:
+        return None
+    var micros = Int64(days.value()) * 86_400_000_000
+    if c.done():
+        return micros
+    if c.peek() != 84 and c.peek() != 32:
+        return None
+    c.i += 1
+    if c.done():
+        return micros
+    var h = c.number(1, 2)
+    if h < 0 or h > 23 or c.peek() != 58:
+        return None
+    c.i += 1
+    var mi = c.number(1, 2)
+    if mi < 0 or mi > 59:
+        return None
+    var sec = 0
+    var frac = 0
+    if c.peek() == 58:
+        c.i += 1
+        sec = c.number(1, 2)
+        if sec < 0 or sec > 59:
+            return None
+        if c.peek() == 46:
+            c.i += 1
+            var start = c.i
+            frac = c.number(1, 6)
+            if frac < 0:
+                return None
+            for _ in range(6 - (c.i - start)):
+                frac *= 10
+            if _is_digit(UInt8(max(c.peek(), 0))):
+                return None  # finer than a microsecond
+    micros += Int64(((h * 60 + mi) * 60 + sec) * 1_000_000 + frac)
+    while c.peek() == 32:
+        c.i += 1
+    if c.done():
+        return micros
+    var rest = String(unsafe_from_utf8=Span(c.b)[c.i :]).upper()
+    if rest == "Z" or rest == "UTC":
+        return micros
+    if c.peek() == 43 or c.peek() == 45:
+        var sign = 1 if c.peek() == 43 else -1
+        c.i += 1
+        var oh = c.number(2, 2)
+        if oh < 0 or oh > 18:
+            return None
+        if c.peek() == 58:
+            c.i += 1
+        var om = 0
+        if not c.done():
+            om = c.number(2, 2)
+            if om < 0 or om > 59:
+                return None
+        if not c.done():
+            return None
+        return micros - Int64(sign * (oh * 60 + om) * 60) * 1_000_000
+    return None
+
+
+def _typed_sql_literal(keyword: String, text: String) raises -> Lit:
+    """SQL's `DATE '...'`, `TIMESTAMP '...'`, `TIMESTAMP_NTZ '...'`,
+    `X'...'`."""
+    if keyword == "X":
+        var b = text.lower().as_bytes()
+        if len(b) % 2 != 0:
+            raise _cast_invalid(text, "BINARY")
+        for c in b:
+            if not (_is_digit(c) or (c >= 97 and c <= 102)):
+                raise _cast_invalid(text, "BINARY")
+        return Lit(LK_BINARY, text.lower())
+    if keyword == "DATE":
+        var d = parse_date(text)
+        if not d:
+            raise _cast_invalid(text, "DATE")
+        return Lit(LK_DATE, String(d.value()))
+    var t = parse_timestamp(text)
+    if not t:
+        raise _cast_invalid(text, keyword)
+    return Lit(
+        LK_TIMESTAMP_NTZ if keyword == "TIMESTAMP_NTZ" else LK_TIMESTAMP,
+        String(t.value()),
+    )
+
+
+# ── errors a comparison can raise ───────────────────────────────────────────
+
+
+def _lit_type_name(lit: Lit) -> String:
+    if lit.kind == LK_INT:
+        try:
+            var v = atol(lit.text)
+            if v >= -2147483648 and v <= 2147483647:
+                return "INT"
+        except:
+            pass
+        return "BIGINT"
+    if lit.kind == LK_DOUBLE:
+        return "DOUBLE"
+    if lit.kind == LK_DECIMAL:
+        return "DECIMAL"
+    if lit.kind == LK_STRING:
+        return "STRING"
+    if lit.kind == LK_BOOL:
+        return "BOOLEAN"
+    if lit.kind == LK_DATE:
+        return "DATE"
+    if lit.kind == LK_TIMESTAMP:
+        return "TIMESTAMP"
+    if lit.kind == LK_TIMESTAMP_NTZ:
+        return "TIMESTAMP_NTZ"
+    return "BINARY"
+
+
+def _sql_type_name(f: FieldSpec) -> String:
+    """A column's type as Spark's error messages spell it."""
+    if f.dtype == DT_DECIMAL128:
+        return (
+            String("DECIMAL(")
+            + String(f.precision)
+            + ","
+            + String(f.scale)
+            + ")"
+        )
+    if f.dtype == DT_INT64:
+        return "BIGINT"
+    var name = spark_type_name(f).upper()
+    if name == "INTEGER":
+        return "INT"
+    return name
+
+
+def _type_mismatch(
+    column: String, cmp: String, f: FieldSpec, lit: Lit
+) -> Error:
+    return spark_error(
+        GrpcStatus.INVALID_ARGUMENT,
+        ANALYSIS_EXCEPTION,
+        "42K09",
+        "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+        String('[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve "(')
+        + column
+        + " "
+        + cmp
+        + " "
+        + _sql_literal_text(lit)
+        + ')" due to data type mismatch: the left and right operands of the'
+        + ' binary operator have incompatible types ("'
+        + _sql_type_name(f)
+        + '" and "'
+        + _lit_type_name(lit)
+        + '").',
+    )
+
+
+def _sql_literal_text(lit: Lit) -> String:
+    """A literal the way Spark prints it in an expression."""
+    var k = lit.kind
+    if k == LK_STRING:
+        return String("'") + lit.text + "'"
+    if k == LK_BINARY:
+        return String("X'") + lit.text.upper() + "'"
+    if k == LK_DATE:
+        try:
+            return String("DATE '") + _civil_text(atol(lit.text)) + "'"
+        except:
+            return lit.text
+    return lit.text
+
+
+def _civil_text(days: Int) -> String:
+    """Days since 1970-01-01 as `yyyy-mm-dd` (Hinnant's civil_from_days)."""
+    var z = days + 719468
+    var era = (z if z >= 0 else z - 146096) // 146097
+    var doe = z - era * 146097
+    var yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    var doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    var mp = (5 * doy + 2) // 153
+    var d = doy - (153 * mp + 2) // 5 + 1
+    var m = mp + 3 if mp < 10 else mp - 9
+    var y = yoe + era * 400 + (1 if m <= 2 else 0)
+
+    def pad(v: Int, w: Int) -> String:
+        var t = String(v)
+        while t.byte_length() < w:
+            t = "0" + t
+        return t
+
+    return pad(y, 4) + "-" + pad(m, 2) + "-" + pad(d, 2)
+
+
+def _cast_invalid(value: String, to_type: String) -> Error:
+    """A string literal that does not read as the column's type, raised as
+    Spark raises it: `CAST_INVALID_INPUT`, a `DateTimeException` for the
+    date and time types and a `NumberFormatException` for the numbers."""
+    var classes = String(
+        "org.apache.spark.SparkRuntimeException,java.lang.RuntimeException"
+    )
+    if to_type.startswith("DATE") or to_type.startswith("TIMESTAMP"):
+        classes = (
+            "org.apache.spark.SparkDateTimeException,"
+            "java.time.DateTimeException"
+        )
+    elif to_type != "BOOLEAN" and to_type != "BINARY":
+        classes = (
+            "org.apache.spark.SparkNumberFormatException,"
+            "java.lang.NumberFormatException"
+        )
+    return spark_error(
+        GrpcStatus.INVALID_ARGUMENT,
+        classes,
+        "22018",
+        "CAST_INVALID_INPUT",
+        String("[CAST_INVALID_INPUT] The value '")
+        + value
+        + '\' of the type "STRING" cannot be cast to "'
+        + to_type
+        + '" because it is malformed. Correct the value as per the syntax,'
+        + " or change its target type. Use `try_cast` to tolerate malformed"
+        + " input and return NULL instead. SQLSTATE: 22018",
+    )
+
+
+# ── coercion ────────────────────────────────────────────────────────────────
+
+
+def _cmp_dsl(cmp: String, col: String, value: String) -> String:
+    return String("[") + _json_quote(cmp) + "," + col + "," + value + "]"
+
+
+def _on_grid(
+    cmp: String,
+    col: String,
+    v: _Scaled,
+    lo: Int128,
+    hi: Int128,
+    scale: Int = -1,
+) -> String:
+    """`col cmp v` for a column whose values are the integers in `[lo, hi]`
+    (scaled), with an answer for every row that matches Spark's, including
+    null rows under a `NOT`: every rewrite is a comparison, never a constant,
+    so a null still compares false and its negation still false."""
+    var c = v.floor + 1
+    var above: Bool
+    var below: Bool
+    if v.huge != 0:
+        above = v.huge > 0
+        below = v.huge < 0
+    elif v.exact:
+        above = v.floor > hi
+        below = v.floor < lo
+    else:  # strictly between floor and floor + 1
+        above = v.floor >= hi
+        below = c <= lo
+
+    def render(x: Int128) {imm scale} -> String:
+        return _decimal_text(x, scale) if scale >= 0 else String(x)
+
+    if above:
+        if cmp == "=" or cmp == ">" or cmp == ">=":
+            return _cmp_dsl(">", col, render(hi))  # never true
+        return _cmp_dsl("<=", col, render(hi))  # true unless null
+    if below:
+        if cmp == "=" or cmp == "<" or cmp == "<=":
+            return _cmp_dsl("<", col, render(lo))
+        return _cmp_dsl(">=", col, render(lo))
+    if v.exact:
+        return _cmp_dsl(cmp, col, render(v.floor))
+    if cmp == "=":
+        return (
+            String('["and",')
+            + _cmp_dsl(">", col, render(v.floor))
+            + ","
+            + _cmp_dsl("<", col, render(c))
+            + "]"
+        )
+    if cmp == "!=":
+        return (
+            String('["or",')
+            + _cmp_dsl("<=", col, render(v.floor))
+            + ","
+            + _cmp_dsl(">=", col, render(c))
+            + "]"
+        )
+    if cmp == "<" or cmp == "<=":
+        return _cmp_dsl("<=", col, render(v.floor))
+    return _cmp_dsl(">=", col, render(c))
+
+
+def _decimal_text(v: Int128, scale: Int) -> String:
+    """An unscaled value as a JSON string `"-12.50"`."""
+    var neg = v < 0
+    var digits = String(-v if neg else v)
+    while digits.byte_length() <= scale:
+        digits = "0" + digits
+    var cut = digits.byte_length() - scale
+    var out = String("-") if neg else String("")
+    out += String(digits[byte=:cut])
+    if scale > 0:
+        out += "." + String(digits[byte=cut:])
+    return _json_quote(out)
+
+
+def _pow10(n: Int) -> Int128:
+    var v = Int128(1)
+    for _ in range(n):
+        v *= 10
+    return v
+
+
+def _num_of(lit: Lit, to_type: String) raises -> _Num:
+    """A numeric literal (or a string Spark would cast to a number)."""
+    var n = _parse_num(lit.text)
+    if not n:
+        raise _cast_invalid(lit.text, to_type)
+    return n.value().copy()
+
+
+def _float32_neighbours(v: Float64) -> Tuple[Float64, Float64]:
+    """The float32 values just below and just above `v`, which no float32
+    equals."""
+    var f = Float32(v)
+    var bits = bitcast[DType.uint32](f)
+    var up: Float32
+    var down: Float32
+    # Moving one ulp away from zero is +1 on the bits, towards zero -1.
+    if f >= 0:
+        up = bitcast[DType.float32](bits + 1)
+        down = bitcast[DType.float32](bits - 1) if f > 0 else -bitcast[
+            DType.float32
+        ](UInt32(1))
+    else:
+        up = bitcast[DType.float32](bits - 1)
+        down = bitcast[DType.float32](bits + 1)
+    if Float64(f) < v:
+        return (Float64(f), Float64(up))
+    return (Float64(down), Float64(f))
+
+
+def _float_dsl(cmp: String, col: String, v: Float64, single: Bool) -> String:
+    """A comparison of a float or double column with `v`, as Spark makes it:
+    a float column is widened to double, so a `v` no float32 holds equals
+    nothing and orders between its two neighbours."""
+    if not single or Float64(Float32(v)) == v:
+        return _cmp_dsl(cmp, col, String(v))
+    comptime F32_MAX = 3.4028234663852886e38
+    if isinf(Float32(v)):
+        # Beyond every finite float32: only infinities lie past it.
+        var edge = F32_MAX if v > 0 else -F32_MAX
+        if cmp == "=":
+            # Never true: nothing is both above and below the edge.
+            return (
+                String('["and",')
+                + _cmp_dsl(">", col, String(edge))
+                + ","
+                + _cmp_dsl("<", col, String(edge))
+                + "]"
+            )
+        if cmp == "!=":
+            return (
+                String('["or",')
+                + _cmp_dsl("<=", col, String(edge))
+                + ","
+                + _cmp_dsl(">=", col, String(edge))
+                + "]"
+            )
+        if v > 0:
+            return _cmp_dsl(
+                "<=" if (cmp == "<" or cmp == "<=") else ">", col, String(edge)
+            )
+        return _cmp_dsl(
+            ">=" if (cmp == ">" or cmp == ">=") else "<", col, String(edge)
+        )
+    var nb = _float32_neighbours(v)
+    if cmp == "=":
+        return (
+            String('["and",')
+            + _cmp_dsl(">", col, String(nb[0]))
+            + ","
+            + _cmp_dsl("<", col, String(nb[1]))
+            + "]"
+        )
+    if cmp == "!=":
+        return (
+            String('["or",')
+            + _cmp_dsl("<=", col, String(nb[0]))
+            + ","
+            + _cmp_dsl(">=", col, String(nb[1]))
+            + "]"
+        )
+    if cmp == "<" or cmp == "<=":
+        return _cmp_dsl("<=", col, String(nb[0]))
+    return _cmp_dsl(">=", col, String(nb[1]))
+
+
+comptime _UUID_MIN = "00000000-0000-0000-0000-000000000000"
+
+
+def _uuid_dash(i: Int) -> Bool:
+    return i == 8 or i == 13 or i == 18 or i == 23
+
+
+def _uuid_char(i: Int, b: UInt8) -> Bool:
+    """Whether `b` can be byte `i` of a uuid as Spark shows it: lowercase."""
+    if _uuid_dash(i):
+        return b == 45
+    return _is_digit(b) or (b >= 97 and b <= 102)
+
+
+def _uuid_below(i: Int, b: UInt8) -> Optional[UInt8]:
+    """The largest byte a uuid can have at `i` that is below `b`."""
+    if _uuid_dash(i):
+        return Optional[UInt8](UInt8(45)) if b > 45 else None
+    if b > 102:
+        return UInt8(102)
+    if b > 97:
+        return b - 1
+    if b > 57:
+        return UInt8(57)
+    if b > 48:
+        return b - 1
+    return None
+
+
+def _uuid_floor(text: String) -> Optional[String]:
+    """The largest uuid, in the text form Spark compares (lowercase), that is
+    at most `text` in string order; None when every uuid is above it. A uuid
+    column compared with any string is then a comparison with this one."""
+    var b = text.as_bytes()
+    var n = min(len(b), 36)
+    var i = 0
+    while i < n and _uuid_char(i, b[i]):
+        i += 1
+    if i == 36:
+        return String(text[byte=0:36])  # a uuid, or one followed by more
+    # Back off from the first byte no uuid can have there (or from the end
+    # of a string shorter than a uuid, which every uuid with it as a prefix
+    # sorts after), to the last place a smaller byte fits.
+    var j = i
+    var below = _uuid_below(j, b[j]) if j < len(b) else None
+    while not below:
+        j -= 1
+        if j < 0:
+            return None
+        below = _uuid_below(j, b[j])
+    var out = List[UInt8](capacity=36)
+    for k in range(j):
+        out.append(b[k])
+    out.append(below.value())
+    for k in range(j + 1, 36):
+        out.append(UInt8(45) if _uuid_dash(k) else UInt8(102))
+    return String(unsafe_from_utf8=Span(out))
+
+
+def _string_bool(text: String) -> Optional[Bool]:
+    var t = String(text.strip()).lower()
+    if t == "t" or t == "true" or t == "y" or t == "yes" or t == "1":
+        return True
+    if t == "f" or t == "false" or t == "n" or t == "no" or t == "0":
+        return False
+    return None
+
+
+def coerce_literal(
+    cmp: String, column: String, c: TableColumn, lit: Lit
+) raises -> String:
+    """`column cmp lit` in the filter DSL, with `lit` made the column's type
+    the way Spark's coercion would, or the error Spark would raise.
+
+    `column` is the resolved name. A column whose type this server cannot
+    send (`c.supported` False) is compared untyped, and iceberg.mojo types
+    the literal.
+    """
+    var col = _json_quote(column)
+    ref f = c.field
+    if not c.supported:
+        return _cmp_dsl(cmp, col, _untyped(lit))
+    var dt = f.dtype
+    if dt == DT_LIST or dt == DT_STRUCT or dt == DT_MAP:
+        raise unsupported(
+            String("a filter on the ")
+            + spark_type_name(f)
+            + " column `"
+            + column
+            + "`"
+        )
+    var k = lit.kind
+
+    if dt == DT_BOOL:
+        if k == LK_BOOL:
+            return _cmp_dsl(cmp, col, lit.text)
+        if k == LK_STRING:
+            var b = _string_bool(lit.text)
+            if not b:
+                raise _cast_invalid(lit.text, "BOOLEAN")
+            return _cmp_dsl(cmp, col, "true" if b.value() else "false")
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_INT32 or dt == DT_INT64 or dt == DT_DECIMAL128:
+        var scale = f.scale if dt == DT_DECIMAL128 else 0
+        var lo: Int128
+        var hi: Int128
+        if dt == DT_INT32:
+            lo = Int128(-2147483648)
+            hi = Int128(2147483647)
+        elif dt == DT_INT64:
+            lo = Int128(Int64.min)
+            hi = Int128(Int64.max)
+        else:
+            hi = _pow10(f.precision) - 1
+            lo = -hi
+        if k == LK_INT or k == LK_DECIMAL or k == LK_DOUBLE or k == LK_STRING:
+            if k == LK_STRING and dt != DT_DECIMAL128:
+                # ANSI casts the string to the column's integer type.
+                var n0 = _num_of(lit, _sql_type_name(f))
+                if n0.scale > 0:
+                    raise _cast_invalid(lit.text, _sql_type_name(f))
+            var v = _scaled(_num_of(lit, _sql_type_name(f)), scale)
+            return _on_grid(
+                cmp, col, v, lo, hi, scale if dt == DT_DECIMAL128 else -1
+            )
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_FLOAT32 or dt == DT_FLOAT64:
+        if k == LK_INT or k == LK_DECIMAL or k == LK_DOUBLE or k == LK_STRING:
+            var v: Float64
+            try:
+                v = Float64(String(lit.text.strip()))
+            except:
+                raise _cast_invalid(lit.text, _sql_type_name(f))
+            if isnan(v) or isinf(v):
+                raise unsupported("a NaN or infinite literal in a filter")
+            return _float_dsl(cmp, col, v, dt == DT_FLOAT32)
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_DATE32:
+        var lo = Int128(-2147483648)
+        var hi = Int128(2147483647)
+        if k == LK_DATE:
+            return _cmp_dsl(cmp, col, lit.text)
+        if k == LK_STRING:
+            var d = parse_date(lit.text)
+            if not d:
+                raise _cast_invalid(lit.text, "DATE")
+            return _cmp_dsl(cmp, col, String(d.value()))
+        if k == LK_TIMESTAMP or k == LK_TIMESTAMP_NTZ:
+            # The date is widened to midnight (UTC, the session zone).
+            var t = Int128(atol(lit.text))
+            comptime DAY = 86_400_000_000
+            var fl = t // DAY
+            return _on_grid(cmp, col, _Scaled(fl, t % DAY == 0, 0), lo, hi)
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_TIMESTAMP:
+        if k == LK_TIMESTAMP or k == LK_TIMESTAMP_NTZ:
+            return _cmp_dsl(cmp, col, lit.text)
+        if k == LK_DATE:
+            return _cmp_dsl(
+                cmp, col, String(Int64(atol(lit.text)) * 86_400_000_000)
+            )
+        if k == LK_STRING:
+            var t = parse_timestamp(lit.text)
+            if not t:
+                raise _cast_invalid(
+                    lit.text,
+                    "TIMESTAMP" if f.tz.byte_length() > 0 else "TIMESTAMP_NTZ",
+                )
+            return _cmp_dsl(cmp, col, String(t.value()))
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_BINARY:
+        if k == LK_BINARY:
+            return _cmp_dsl(cmp, col, _json_quote(lit.text))
+        if k == LK_STRING:
+            # A string is cast to its UTF-8 bytes.
+            return _cmp_dsl(cmp, col, _json_quote(_hex(lit.text.as_bytes())))
+        raise _type_mismatch(column, cmp, f, lit)
+
+    if dt == DT_UTF8:
+        if k != LK_STRING:
+            raise _type_mismatch(column, cmp, f, lit)
+        if c.type_name == "uuid":
+            # Spark compares the uuid's text, so any string goes: one that is
+            # not a lowercase uuid is never equal, and orders against the
+            # uuids by its place among their texts.
+            var fl = _uuid_floor(lit.text)
+            if fl and fl.value() == lit.text:
+                return _cmp_dsl(cmp, col, _json_quote(lit.text))
+            var lowest = _json_quote(String(_UUID_MIN))
+            if cmp == "=":
+                return _cmp_dsl("<", col, lowest)  # never true
+            if cmp == "!=":
+                return _cmp_dsl(">=", col, lowest)  # true unless null
+            if not fl:
+                if cmp == "<" or cmp == "<=":
+                    return _cmp_dsl("<", col, lowest)
+                return _cmp_dsl(">=", col, lowest)
+            var at = _json_quote(fl.value())
+            if cmp == "<" or cmp == "<=":
+                return _cmp_dsl("<=", col, at)
+            return _cmp_dsl(">", col, at)
+        return _cmp_dsl(cmp, col, _json_quote(lit.text))
+    raise unsupported(String("a filter on the column `") + column + "`")
+
+
+def _untyped(lit: Lit) -> String:
+    """A literal as JSON with no column to type it against: what iceberg.mojo
+    is handed for a column this server does not send."""
+    if lit.kind == LK_STRING or lit.kind == LK_BINARY:
+        return _json_quote(lit.text)
+    if lit.kind == LK_DECIMAL:
+        return lit.text
+    return lit.text
 
 
 # ── resolving against a table ───────────────────────────────────────────────
@@ -1058,7 +2020,7 @@ struct TableInfo(Copyable, Movable):
     """A table a `SparkTableSource` has found and pinned."""
 
     var location: String
-    """Opaque to the server; handed back to `SparkTableSource.scan`."""
+    """Opaque to the server; handed back to `SparkTableSource.open`."""
     var snapshot_id: Int64
     """The snapshot every read of this plan uses; -1 for an empty table."""
     var columns: List[TableColumn]
@@ -1076,6 +2038,24 @@ struct ResolvedScan(Copyable, Movable):
     var filter: String
     """iceberg.mojo's filter DSL; `["true"]` for none."""
     var limit: Int
+    """How many rows the scan stops after; -1 for all."""
+    var post_filter: String
+    """A filter for the rows the limit let through (`limit(n).where(...)`),
+    in the same DSL; `["true"]` for none."""
+    var post_columns: List[String]
+    """Columns `post_filter` reads that are not among `columns`: the source
+    reads them too, and drops them once the filter is applied."""
+    var post_limit: Int
+    """At most this many of the rows `post_filter` kept; -1 for all."""
+
+    def has_post_filter(self) -> Bool:
+        return self.post_filter != '["true"]'
+
+    def row_limit(self) -> Int:
+        """How many rows the result may have, whichever limit says it."""
+        if self.has_post_filter():
+            return self.post_limit
+        return self.limit
 
 
 def _find_column(names: List[String], name: String) -> Int:
@@ -1107,7 +2087,12 @@ def _unresolved(name: String, visible: List[String]) -> Error:
     )
 
 
-def _dsl(q: SparkQuery, i: Int, names: List[String]) raises -> String:
+def _dsl(
+    q: SparkQuery, i: Int, names: List[String], cols: List[TableColumn]
+) raises -> String:
+    """Node `i` in the DSL. With `cols` (the table's columns, as `names`)
+    every literal is typed against its column; without, it goes as written.
+    """
     ref n = q.nodes[i]
     if n.op == P_TRUE:
         return '["true"]'
@@ -1116,37 +2101,81 @@ def _dsl(q: SparkQuery, i: Int, names: List[String]) raises -> String:
     if n.op == P_AND or n.op == P_OR:
         return (
             String('["and",' if n.op == P_AND else '["or",')
-            + _dsl(q, n.left, names)
+            + _dsl(q, n.left, names, cols)
             + ","
-            + _dsl(q, n.right, names)
+            + _dsl(q, n.right, names, cols)
             + "]"
         )
     if n.op == P_NOT:
-        return String('["not",') + _dsl(q, n.left, names) + "]"
+        return String('["not",') + _dsl(q, n.left, names, cols) + "]"
     var k = _find_column(names, n.column)
     if k < 0:
         raise _unresolved(n.column, names)
     var col = _json_quote(names[k])
-    if n.op == P_IS_NULL:
-        return String('["is-null",') + col + "]"
-    if n.op == P_NOT_NULL:
-        return String('["not-null",') + col + "]"
-    return String("[") + _json_quote(n.cmp) + "," + col + "," + n.literal + "]"
+    if n.op == P_IS_NULL or n.op == P_NOT_NULL:
+        if len(cols) > 0:
+            var dt = cols[k].field.dtype
+            if cols[k].supported and (
+                dt == DT_LIST or dt == DT_STRUCT or dt == DT_MAP
+            ):
+                raise unsupported(
+                    String("a filter on the ")
+                    + spark_type_name(cols[k].field)
+                    + " column `"
+                    + names[k]
+                    + "`"
+                )
+        return (
+            String('["is-null",' if n.op == P_IS_NULL else '["not-null",')
+            + col
+            + "]"
+        )
+    if len(cols) > 0:
+        return coerce_literal(n.cmp, names[k], cols[k], n.literal)
+    return _cmp_dsl(n.cmp, col, _untyped(n.literal))
 
 
-def filter_dsl(q: SparkQuery, names: List[String]) raises -> String:
-    """Every `Filter` of `q`, ANDed, in iceberg.mojo's DSL, with column
-    names resolved against `names`."""
-    if len(q.filters) == 0:
+def _and_all(
+    q: SparkQuery,
+    roots: List[Int],
+    names: List[String],
+    cols: List[TableColumn],
+) raises -> String:
+    if len(roots) == 0:
         return '["true"]'
-    var out = _dsl(q, q.filters[0], names)
-    for k in range(1, len(q.filters)):
-        out = String('["and",') + out + "," + _dsl(q, q.filters[k], names) + "]"
+    var out = _dsl(q, roots[0], names, cols)
+    for k in range(1, len(roots)):
+        out = (
+            String('["and",') + out + "," + _dsl(q, roots[k], names, cols) + "]"
+        )
     return out
 
 
+def filter_dsl(q: SparkQuery, names: List[String]) raises -> String:
+    """Every `Filter` of `q` below its limit, ANDed, in iceberg.mojo's DSL,
+    with column names resolved against `names` and literals as written."""
+    return _and_all(q, q.filters, names, List[TableColumn]())
+
+
+def _columns_of(
+    q: SparkQuery, i: Int, names: List[String], mut out: List[String]
+):
+    """The resolved columns node `i` reads, added to `out` once each."""
+    ref n = q.nodes[i]
+    if n.op == P_AND or n.op == P_OR:
+        _columns_of(q, n.left, names, out)
+        _columns_of(q, n.right, names, out)
+    elif n.op == P_NOT:
+        _columns_of(q, n.left, names, out)
+    elif n.op != P_TRUE and n.op != P_FALSE:
+        var k = _find_column(names, n.column)
+        if k >= 0 and not (names[k] in out):
+            out.append(names[k])
+
+
 def resolve(q: SparkQuery, var info: TableInfo) raises -> ResolvedScan:
-    """`q` against a table: the output columns and the filter.
+    """`q` against a table: the output columns and the filters, every
+    literal typed against its column.
 
     A filter may name any column of the table, including one a projection
     below it dropped, as Spark's analyzer allows. A selected column whose
@@ -1179,12 +2208,23 @@ def resolve(q: SparkQuery, var info: TableInfo) raises -> ResolvedScan:
                 + name
                 + "` of type "
                 + c.type_name
-                + " (supported: long, double, boolean, string, timestamp,"
-                + " timestamptz); select() the others"
+                + " (supported: boolean, int, long, float, double, decimal,"
+                + " date, timestamp, timestamptz, string, uuid, fixed, binary,"
+                + " and list, struct and map of those); select() the others"
             )
         fields.append(c.field)
-    var dsl = filter_dsl(q, all_names)
-    return ResolvedScan(info^, fields^, visible^, dsl^, q.limit)
+    var dsl = _and_all(q, q.filters, all_names, info.columns)
+    var post = _and_all(q, q.post_filters, all_names, info.columns)
+    var read = List[String]()
+    for r in q.post_filters:
+        _columns_of(q, r, all_names, read)
+    var extra = List[String]()
+    for name in read:
+        if not (name in visible):
+            extra.append(name)
+    return ResolvedScan(
+        info^, fields^, visible^, dsl^, q.limit, post^, extra^, q.post_limit
+    )
 
 
 # ── Spark types ─────────────────────────────────────────────────────────────
@@ -1194,14 +2234,36 @@ def spark_type_name(f: FieldSpec) -> String:
     """The type as Spark prints it (`printSchema`, `dtypes`)."""
     if f.dtype == DT_INT64:
         return "long"
+    if f.dtype == DT_INT32:
+        return "integer"
     if f.dtype == DT_FLOAT64:
         return "double"
+    if f.dtype == DT_FLOAT32:
+        return "float"
     if f.dtype == DT_BOOL:
         return "boolean"
     if f.dtype == DT_UTF8:
         return "string"
+    if f.dtype == DT_BINARY:
+        return "binary"
+    if f.dtype == DT_DATE32:
+        return "date"
+    if f.dtype == DT_DECIMAL128:
+        return (
+            String("decimal(")
+            + String(f.precision)
+            + ","
+            + String(f.scale)
+            + ")"
+        )
     if f.dtype == DT_TIMESTAMP:
         return "timestamp" if f.tz.byte_length() > 0 else "timestamp_ntz"
+    if f.dtype == DT_LIST:
+        return "array"
+    if f.dtype == DT_STRUCT:
+        return "struct"
+    if f.dtype == DT_MAP:
+        return "map"
     return "unknown"
 
 
@@ -1209,12 +2271,25 @@ def _spark_type(f: FieldSpec) raises -> DataType:
     var t = DataType()
     if f.dtype == DT_INT64:
         t.long = DataType_Long()
+    elif f.dtype == DT_INT32:
+        t.integer = DataType_Integer()
     elif f.dtype == DT_FLOAT64:
         t.double = DataType_Double()
+    elif f.dtype == DT_FLOAT32:
+        t.float = DataType_Float()
     elif f.dtype == DT_BOOL:
         t.boolean = DataType_Boolean()
     elif f.dtype == DT_UTF8:
         t.string = DataType_String()
+    elif f.dtype == DT_BINARY:
+        t.binary = DataType_Binary()
+    elif f.dtype == DT_DATE32:
+        t.date = DataType_Date()
+    elif f.dtype == DT_DECIMAL128:
+        var d = DataType_Decimal()
+        d.precision = Int64(f.precision)
+        d.scale = Int64(f.scale)
+        t.decimal = d^
     elif f.dtype == DT_TIMESTAMP and f.unit == TU_MICRO:
         # Spark has one timestamp unit, the microsecond. A zone makes it a
         # TimestampType (an instant); none, a TimestampNTZType.
@@ -1222,13 +2297,26 @@ def _spark_type(f: FieldSpec) raises -> DataType:
             t.timestamp = DataType_Timestamp()
         else:
             t.timestamp_ntz = DataType_TimestampNTZ()
+    elif f.dtype == DT_LIST:
+        var a = DataType_Array()
+        a.element_type = _spark_type(f.child(0)).encode()
+        a.contains_null = f.child(0).nullable
+        t.array = a^
+    elif f.dtype == DT_MAP:
+        var entries = f.child(0)
+        var m = DataType_Map()
+        m.key_type = _spark_type(entries.child(0)).encode()
+        m.value_type = _spark_type(entries.child(1)).encode()
+        m.value_contains_null = entries.child(1).nullable
+        t.map = m^
+    elif f.dtype == DT_STRUCT:
+        t.struct_ = _spark_struct(f.children[])
     else:
         raise unsupported(String("the type of column `") + f.name + "`")
     return t^
 
 
-def spark_schema(fields: List[FieldSpec]) raises -> DataType:
-    """The result schema as a Spark `StructType`."""
+def _spark_struct(fields: List[FieldSpec]) raises -> DataType_Struct:
     var st = DataType_Struct()
     for f in fields:
         var sf = DataType_StructField()
@@ -1236,24 +2324,64 @@ def spark_schema(fields: List[FieldSpec]) raises -> DataType:
         sf.data_type = _spark_type(f).encode()
         sf.nullable = f.nullable
         st.fields.append(sf^)
+    return st^
+
+
+def spark_schema(fields: List[FieldSpec]) raises -> DataType:
+    """The result schema as a Spark `StructType`."""
     var t = DataType()
-    t.struct_ = st^
+    t.struct_ = _spark_struct(fields)
     return t^
+
+
+def _tree(mut out: String, f: FieldSpec, prefix: String, note: String):
+    """One line of `printSchema()` for `f`, then its children's.
+
+    `note` is what follows the type: `(nullable = ...)` for a field, the
+    `containsNull` / `valueContainsNull` Spark prints for an element or a
+    value, nothing for a map key.
+    """
+    out += prefix + "|-- " + f.name + ": " + spark_type_name(f) + note + "\n"
+    var inner = prefix + "|    "
+    if f.dtype == DT_LIST:
+        var e = f.child(0)
+        e.name = "element"
+        _tree(
+            out,
+            e,
+            inner,
+            String(" (containsNull = ")
+            + ("true" if e.nullable else "false")
+            + ")",
+        )
+    elif f.dtype == DT_MAP:
+        var k = f.child(0).child(0)
+        var v = f.child(0).child(1)
+        k.name = "key"
+        v.name = "value"
+        _tree(out, k, inner, "")
+        _tree(
+            out,
+            v,
+            inner,
+            String(" (valueContainsNull = ")
+            + ("true" if v.nullable else "false")
+            + ")",
+        )
+    elif f.dtype == DT_STRUCT:
+        for c in f.children[]:
+            _tree(out, c, inner, _nullable_note(c))
+
+
+def _nullable_note(f: FieldSpec) -> String:
+    return String(" (nullable = ") + ("true" if f.nullable else "false") + ")"
 
 
 def tree_string(fields: List[FieldSpec]) -> String:
     """`printSchema()`'s text, in Spark's format."""
     var out = String("root\n")
     for f in fields:
-        out += (
-            String(" |-- ")
-            + f.name
-            + ": "
-            + spark_type_name(f)
-            + " (nullable = "
-            + ("true" if f.nullable else "false")
-            + ")\n"
-        )
+        _tree(out, f, " ", _nullable_note(f))
     return out
 
 
@@ -1271,4 +2399,8 @@ def explain_string(scan: ResolvedScan, table: TableRef) -> String:
     out += " filter=" + scan.filter
     if scan.limit >= 0:
         out += " limit=" + String(scan.limit)
+    if scan.has_post_filter():
+        out += "\n+- then Filter " + scan.post_filter
+        if scan.post_limit >= 0:
+            out += "\n+- then Limit " + String(scan.post_limit)
     return out + "\n"
