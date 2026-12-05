@@ -540,14 +540,22 @@ if pid:
               f"{grew >> 20} MiB for a {table.nbytes >> 20} MiB result")
 
 # Interrupt from PySpark while a result is being read: the iterator raises.
+# How much of the result the client has already taken in when the interrupt
+# lands is up to its gRPC buffers and the machine, and a fast one can have
+# all of it, so a complete read is a race lost, not a failure; the stub check
+# below is the one that holds the stream still and asserts it stops.
 spark.addTag("flight-stop")
 n = 0
+stopped = []
 try:
     for _ in big.toLocalIterator():
         n += 1
         if n == 1000:
             stopped = spark.interruptTag("flight-stop")
-    fail(f"interruptTag during toLocalIterator: all {n} rows came")
+    if len(stopped) != 1:
+        fail(f"interruptTag during toLocalIterator: {stopped}")
+    else:
+        print(f"interruptTag during toLocalIterator: all {n} rows had arrived first")
 except PySparkException as e:
     if e.getCondition() != "OPERATION_CANCELED" or len(stopped) != 1:
         fail(f"interruptTag: {type(e).__name__} {e.getCondition()} {stopped}")
