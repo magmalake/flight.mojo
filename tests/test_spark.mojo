@@ -597,7 +597,7 @@ def _stream_request(op: String, reattachable: Bool) raises -> Request:
     var body = List[UInt8]()
     encode_grpc_message(Span(req.encode()), body, compressed=False)
     return Request(
-        "POST", String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH), body, "HTTP/2"
+        "POST", String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH), body^, "HTTP/2"
     )
 
 
@@ -661,7 +661,7 @@ def test_streamed_execution_and_interrupt() raises:
         Request(
             "POST",
             String(SPARKCONNECTSERVICE_EXECUTEPLAN_PATH),
-            frame,
+            frame^,
             "HTTP/2",
         )
     )
