@@ -1100,7 +1100,8 @@ struct _SqlParser:
                 raise self.fail(String("the number '") + t.text + "'")
             var text = t.text
             if text.startswith("."):
-                text = "0" + text
+                var padded = "0" + text
+                text = padded^
             elif text.startswith("-."):
                 text = "-0" + String(text[byte=1:])
             var kind = LK_INT
@@ -1568,7 +1569,8 @@ def _civil_text(days: Int) -> String:
     def pad(v: Int, w: Int) -> String:
         var t = String(v)
         while t.byte_length() < w:
-            t = "0" + t
+            var padded = "0" + t
+            t = padded^
         return t
 
     return pad(y, 4) + "-" + pad(m, 2) + "-" + pad(d, 2)
@@ -1677,7 +1679,8 @@ def _decimal_text(v: Int128, scale: Int) -> String:
     var neg = v < 0
     var digits = String(-v if neg else v)
     while digits.byte_length() <= scale:
-        digits = "0" + digits
+        var padded = "0" + digits
+        digits = padded^
     var cut = digits.byte_length() - scale
     var out = String("-") if neg else String("")
     out += String(digits[byte=:cut])
