@@ -21,20 +21,12 @@ mojo = "==1.3.0"
 # Building flare from source means owning its native dependencies too: it
 # dlopens shims it builds itself (libflare_tls, libflare_zlib, libflare_brotli)
 # out of these. Taking the published tin instead would bring them along.
-# The Parquet page codecs, as git dependencies rather than by source path:
-# what is needed at *runtime* is their C shims installed into the environment
-# (libzstdmojo, libbrotlimojo), which a `-I ../x.mojo/src` include does not
-# provide; lz4 is pure Mojo and has none. Without them a server reads the
-# uncompressed gate fixture happily and then aborts on the first real table,
-# because zstd is what Iceberg writes Parquet with by default. iceberg.mojo
-# declares them the same way and for the same reason.
-zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "8ce0a543f0c650171784a69eaf5678dbf10b2849" }
-brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "1af3aaed84b675c8368e824d8e5b5cf3bebf468d" }
 openssl = ">=3.0,<4"
 ca-certificates = "*"
 zlib = ">=1.3.1,<2"
 libbrotlicommon = ">=1,<2"
 libbrotlidec = ">=1,<2"
+# Also what brotli.mojo compresses BROTLI Parquet pages with.
 libbrotlienc = ">=1,<2"
 
 # flare ships its shim builds as activation scripts, so an environment that
