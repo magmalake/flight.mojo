@@ -23,14 +23,13 @@ mojo = "==1.3.0"
 # out of these. Taking the published tin instead would bring them along.
 # The Parquet page codecs, as git dependencies rather than by source path:
 # what is needed at *runtime* is their C shims installed into the environment
-# (libzstdmojo, liblz4mojo, libbrotlimojo), which a `-I ../x.mojo/src` include
-# does not provide. Without them a server reads the uncompressed gate fixture
-# happily and then aborts on the first real table, because zstd is what
-# Iceberg writes Parquet with by default. iceberg.mojo declares them the same
-# way and for the same reason.
-zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "6931d8cc6b94b8081ac8016272f716c003f2ee6b" }
-lz4-mojo = { git = "https://github.com/magmalake/lz4.mojo", rev = "7c226bb67dcd47585ddece412c756621a03ff62c" }
-brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "25970a181de14472877b1013245c20a934c09bf5" }
+# (libzstdmojo, libbrotlimojo), which a `-I ../x.mojo/src` include does not
+# provide; lz4 is pure Mojo and has none. Without them a server reads the
+# uncompressed gate fixture happily and then aborts on the first real table,
+# because zstd is what Iceberg writes Parquet with by default. iceberg.mojo
+# declares them the same way and for the same reason.
+zstd-mojo = { git = "https://github.com/magmalake/zstd.mojo", rev = "8ce0a543f0c650171784a69eaf5678dbf10b2849" }
+brotli-mojo = { git = "https://github.com/magmalake/brotli.mojo", rev = "1af3aaed84b675c8368e824d8e5b5cf3bebf468d" }
 openssl = ">=3.0,<4"
 ca-certificates = "*"
 zlib = ">=1.3.1,<2"
@@ -63,7 +62,7 @@ verify-flight = { cmd = "bash tools/verify_flight.sh", depends-on = ["serve"] }
 # thrift and the four codecs, and everything needs threads.
 #
 # threads.mojo has one `compat/` directory, on the include path beside `src/`.
-serve-iceberg = { cmd = "mkdir -p build && mojo build -I src -I ../flare_mlake -I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../avro.mojo/src -I ../deflate.mojo/src -I ../thrift.mojo/src -I ../zstd.mojo/src -I ../snappy.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../hashes.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../threads.mojo/src -I ../threads.mojo/compat tools/serve_iceberg.mojo -o build/serve_ice" }
+serve-iceberg = { cmd = "mkdir -p build && mojo build -I src -I ../flare_mlake -I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../avro.mojo/src -I ../deflate.mojo/src -I ../thrift.mojo/src -I ../zstd.mojo/src -I ../snappy.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../hashes.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../threads.mojo/src -I ../threads.mojo/compat tools/serve_iceberg.mojo -o build/serve_ice" }
 verify-iceberg = { cmd = "bash tools/verify_iceberg.sh", depends-on = ["serve-iceberg"] }
 
 # The same binary in both roles: two workers, and a coordinator whose endpoints
@@ -73,7 +72,7 @@ verify-cluster = { cmd = "bash tools/verify_cluster.sh", depends-on = ["serve-ic
 
 # Spark Connect over the same read stack: stock PySpark against a warehouse
 # directory, its answers checked against PyIceberg's.
-serve-spark = { cmd = "mkdir -p build && mojo build -I src -I ../flare_mlake -I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../avro.mojo/src -I ../deflate.mojo/src -I ../thrift.mojo/src -I ../zstd.mojo/src -I ../snappy.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../hashes.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../threads.mojo/src -I ../threads.mojo/compat tools/serve_spark.mojo -o build/serve_spark" }
+serve-spark = { cmd = "mkdir -p build && mojo build -I src -I ../flare_mlake -I ../iceberg.mojo/src -I ../parquet.mojo/src -I ../arrow-mlake.mojo/src -I ../memory-region.mojo/src -I ../avro.mojo/src -I ../deflate.mojo/src -I ../thrift.mojo/src -I ../zstd.mojo/src -I ../snappy.mojo/src -I ../lz4.mojo/src -I ../brotli.mojo/src -I ../hashes.mojo/src -I ../roaring.mojo/src -I ../objectstore.mojo/src -I ../evloop.mojo/src -I ../threads.mojo/src -I ../threads.mojo/compat tools/serve_spark.mojo -o build/serve_spark" }
 verify-spark = { cmd = "bash tools/verify_spark.sh", depends-on = ["serve-spark"] }
 
 # Regenerates src/flight/spark_connect_pb.mojo with flare's proto_gen.
